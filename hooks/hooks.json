@@ -1,5 +1,5 @@
 {
-  "description": "Agentic OS Lifecycle Hooks v11: SessionStart (command: auto-init only in git repos, elsewhere via the auto_init_non_git option or /agentic-os:init, plus briefing via hookSpecificOutput.additionalContext) and PostToolUse (command: mechanical dirty-state tracker). The former prompt hooks (UserPromptSubmit, PreCompact, SessionEnd) were removed in 4.21.0 — measured dead: SessionEnd hooks cannot invoke skills, PreCompact output is compacted away, a UserPromptSubmit prompt hook costs one model call per prompt and injects nothing on approve.",
+  "description": "Agentic OS Lifecycle Hooks v12: SessionStart (command: auto-init only in git repos, elsewhere via the auto_init_non_git option or /agentic-os:init, plus briefing via hookSpecificOutput.additionalContext), PostToolUse (command: mechanical dirty-state tracker) and PreCompact (command, 6.1.0: safety net - the mechanical headless consolidation for the compacting session's project; the session itself is exempt from the active/quiet guards, every other session is not). The former prompt hooks (UserPromptSubmit, PreCompact, SessionEnd) were removed in 4.21.0 - measured dead: SessionEnd hooks cannot invoke skills, PreCompact output is compacted away, a UserPromptSubmit prompt hook costs one model call per prompt and injects nothing on approve. The 6.1.0 PreCompact hook outputs nothing; it only writes through wrapup_core.py.",
   "hooks": {
     "SessionStart": [
       {
@@ -21,6 +21,18 @@
             "type": "command",
             "command": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/posttooluse-dirty-tracker.py\"",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/precompact-consolidate.py\"",
+            "timeout": 60
           }
         ]
       }

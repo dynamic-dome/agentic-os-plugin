@@ -17,6 +17,13 @@ keine Skills aufrufen, PreCompact-Output wird wegkomprimiert. Das SessionStart-B
 (`session-start.sh`, `hookSpecificOutput.additionalContext`) ist der einzige Hook-Kanal,
 den das Modell sieht; es feuert auch nach `/compact` erneut.
 
+## precompact-consolidate.py (6.1.0)
+
+Command-Hook PreCompact, gibt nichts aus: ruft vor dem Compacten `wrapup_core.py apply --headless
+--live-session <sid>` für das Projekt der Sitzung auf. Die eigene, pausierte Sitzung ist von den Sperren
+„aktiv“ und „nicht ruhig“ ausgenommen, jede andere Sitzung nicht. Aus: `AGENTIC_OS_PRECOMPACT=off` oder
+`.agent-memory/working/precompact.off`.
+
 ## identity_quote.py (P1/B2)
 
 - Prueft das woertliche User-Zitat eines Kandidaten mit `confirmed: true` und das Zitat eines

@@ -49,7 +49,11 @@ session-bootstrap (read-only, auf Abruf)  →  WORK PHASE  →  wrap-up (Judge u
 
 ### Projektionen
 - **Datei(en):** `scripts/memory_index_projection.py` (MEMORY.md), `scripts/bridge_projection.py` (AGENTS.md), `scripts/projection_text.py`
-- **Aufgabe:** MEMORY.md zeigt seit 6.0.0 nur Regelzeiger und freigegebene Feedback-Learnings (einzelne Learnings kommen in Claude Code ueber den Prelude oder den Atlas); AGENTS.md bleibt unveraendert (Zeiger, bis zu 6 Learnings, Tasks).
+- **Aufgabe:** MEMORY.md zeigt seit 6.0.0 nur Regelzeiger und freigegebene Feedback-Learnings (einzelne Learnings kommen in Claude Code ueber den Prelude oder den Atlas); seit 6.2.0 dazu den Abschnitt "Global (zentraler Store)" mit bis zu 5 Vorlieben (Tag `vorliebe`) aus `~/.agent-memory`, ohne Codex-Zeilen, ohne Zeilen, die das Projekt per Veto abgelehnt hat (Text, Kurzfassung, Herkunft oder Umformulierung ab Jaccard 0,45). Ziel ist die `MEMORY.md` des git-Repos (Worktrees und Unterordner teilen sie und schreiben sie nicht). AGENTS.md bleibt unveraendert (Zeiger, bis zu 6 Learnings, Tasks).
+
+### Zentraler Store (6.2.0)
+- **Datei(en):** `scripts/wrapup_core.py` (`central_store`, `split_vorlieben`, `apply_vorlieben`), `scripts/ingest_codex_memory.py`
+- **Aufgabe:** Wissen, das nicht zu einem Projekt gehoert, liegt einmal in `~/.agent-memory` (`identity_store.resolve_store`): das Codex-Gedaechtnis (`ingest_codex_memory.py` nur noch dort) und Vorlieben des Nutzers (Learnings mit Tag `vorliebe`, ohne projektlokale Quelle, kein Regel-Learning; Schreiben vor dem Projekt-Applier, Ablehnung oder Dublette faellt an der eigenen Stelle in den Projektplan zurueck). `--release-copies` blendet alte Codex-Kopien in Projekt-Stores aus (`superseded_by = moved:central`), ausser freigegebenen und geschuetzten Zeilen; es schreibt nur den Projekt-Store.
 
 ### Salience-Ranking
 - **Datei(en):** `scripts/learnings_top.py`

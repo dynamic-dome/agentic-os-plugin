@@ -97,14 +97,24 @@ def write_atomic(path, text):
 
 
 def main(argv):
+    try:  # 6.2.0 (Codex 28.11., finding 8): the JSON report must not fail on a cp1252 pipe after the writes
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, OSError, ValueError):
+        pass
     ap = argparse.ArgumentParser(prog="ingest_codex_memory.py")
     ap.add_argument("mem_dir")
-    ap.add_argument("--codex-memories", default=os.path.join(os.path.expanduser("~"), ".codex", "memories"))
+    ap.add_argument("--codex-memories", default=os.environ.get("AGENTIC_OS_CODEX_MEMORIES")
+                    or os.path.join(os.path.expanduser("~"), ".codex", "memories"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--release-copies", action="store_true",
+                    help="6.2.0: hide this project store's codex copies behind --central (no ingest)")
+    ap.add_argument("--central", default=None, help="central store for --release-copies")
     try:
         a = ap.parse_args(argv)
     except SystemExit:
         return 2
+    if a.release_copies:
+        return _release_main(a)
 
     summary = os.path.join(a.codex_memories, "memory_summary.md")
     if not os.path.isfile(summary):
@@ -207,10 +217,17 @@ def _ingest(a, summary, store):
     # Unlinked retirees stay in learnings.md: bridge_status governs the bridge
     # only, exactly like an owner veto.
     retired = 0
+    guarded_kept = 0
     if items:
         successors = confirmed + new
+        # 6.2.0 (Codex round 6): the central store is fed by every project's wrap-up now, so pass 3 must not hide a
+        # pointer member, the source of a live rule or a row another row is superseded by - those stay as they are
+        guarded = _guarded(rows)
         for r in active:
             if id(r) in seen:
+                continue
+            if str(r.get("id")) in guarded:
+                guarded_kept += 1
                 continue
             succ = max(successors, key=lambda e: _jaccard(e.get("text", ""), r.get("text", "")), default=None)
             link = succ is not None and _jaccard(succ.get("text", ""), r.get("text", "")) >= LINK_MIN
@@ -230,7 +247,98 @@ def _ingest(a, summary, store):
         if new or rephrased or retired or revived:
             render_learnings_md(a.mem_dir, rows, False, [])
     print(f"codex-ingest: {len(new)} new, {dup} dup, {max(ignored, 0)} ignored, {rephrased} rephrased, "
-          f"{retired} retired, {revived} revived, {dup_rejected} dup-rejected from {summary}")
+          f"{retired} retired, {revived} revived, {dup_rejected} dup-rejected"
+          + (f", {guarded_kept} guarded" if guarded_kept else "") + f" from {summary}")
+    return 0
+
+
+MOVED = "moved:central"
+# Nothing is merged into the central store (Codex 28.11., round 2): vetoes and approvals of ~40 stores do not fit
+# the ingest's snapshot lifecycle (rewordings, historical hashes, revive). What a decision does stays intact:
+# - approved: the row is bridged (approved feedback is listed in the project's MEMORY.md) -> it stays visible;
+# - rejected: the row is never bridged - a hidden row is never bridged either, so the veto keeps its effect, and
+#   bridge_status "rejected" stays in the row. Hiding it also takes the vetoed tip out of the Atlas/Prelude pool,
+#   which serves rejected rows today. Measured 28.11.: 1,507 rejected, 22 approved live copies in 42 stores.
+KEEP_STATUS = ("approved",)
+
+
+def _guarded(rows):
+    """Ids the Pflegelauf guards also protect (Codex rounds 2 and 3): members of a live pointer, sources
+    (derived_from) of a live rule-class learning, and every row on the successor chain of ANY superseded row up to
+    its live end - a chain of codex copies too, so no `superseded_by` ends at a hidden row."""
+    from apply_wrapup import _rule_like  # the maintenance run's own rule predicate (Codex round 5)
+    by_id = {str(r.get("id")): r for r in rows if isinstance(r, dict)}
+    live = [r for r in rows if isinstance(r, dict) and not r.get("superseded_by")]
+    # sources stripped like the maintenance run strips them (" L12 " names L12)
+    guarded = {str(m).strip() for r in live if r.get("kind") == "principle" or _rule_like(r)
+               for m in (r.get("derived_from") or [])}
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("superseded_by"):
+            continue
+        cur, seen = str(r.get("superseded_by")).strip(), set()
+        while cur in by_id and cur not in seen:
+            seen.add(cur)
+            guarded.add(cur)
+            nxt = by_id[cur].get("superseded_by")
+            cur = str(nxt).strip() if nxt else ""
+    return guarded
+
+
+def _locked(mem, dry):
+    return contextlib.nullcontext() if dry else store_lock.store_lock(mem)
+
+
+def release_copies(mem_dir, dry_run=False):
+    """6.2.0: hide the codex copies of a project store that carry no owner decision (D-021: nothing is deleted).
+
+    Since 6.2.0 the Codex memory is ingested into the central store only; the copies a project store got before
+    are duplicates (Atlas also reads the Codex memory itself). Under the project store's lock, every live codex
+    copy gets superseded_by = moved:central (a rejected one keeps bridge_status rejected), except: an approved row
+    stays as it is (see KEEP_STATUS), and so does a member of a live pointer or a row on the successor chain of a
+    non-codex row. Only the
+    project store is written; learnings.md is rendered on every real run that finds moved rows, so a run that
+    stopped between JSON and markdown is repaired by the next one. -> report dict (see the CLI)."""
+    project_store = os.path.join(mem_dir, "learnings", "learnings.json")
+    report = {"ok": True, "store": os.path.abspath(mem_dir), "moved": 0, "kept_decision": [], "kept_guarded": []}
+    with _locked(mem_dir, dry_run):
+        rows = load_rows(project_store)
+        guarded = _guarded(rows)
+        for row in rows:
+            if not (isinstance(row, dict) and is_codex(row) and not row.get("superseded_by")):
+                continue
+            rid = str(row.get("id"))
+            if row.get("bridge_status") in KEEP_STATUS:
+                report["kept_decision"].append(rid)
+            elif rid in guarded:
+                report["kept_guarded"].append(rid)
+            else:
+                row["superseded_by"] = MOVED
+                report["moved"] += 1
+        if not dry_run:
+            if report["moved"]:
+                write_atomic(project_store, json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+            if any(isinstance(r, dict) and r.get("superseded_by") == MOVED for r in rows):
+                render_learnings_md(mem_dir, rows, False, [])
+    return report
+
+
+def _release_main(a):
+    if not a.central:
+        print(json.dumps({"ok": False, "error": "--release-copies needs --central"}))
+        return 2
+    import identity_store
+    if identity_store.same_store(a.mem_dir, a.central):
+        print(json.dumps({"ok": False, "error": "the central store keeps its codex rows; pass a project store"}))
+        return 2
+    if not os.path.isfile(os.path.join(a.central, "learnings", "learnings.json")):
+        print(json.dumps({"ok": False, "error": f"no central store at {a.central}: the copies would have no home"}))
+        return 2
+    try:
+        report = release_copies(a.mem_dir, a.dry_run)
+    except (OSError, ValueError, PlanError) as exc:  # LockTimeout included
+        print(json.dumps({"ok": False, "store": os.path.abspath(a.mem_dir), "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps({**report, "dry_run": a.dry_run}, ensure_ascii=False))
     return 0
 
 

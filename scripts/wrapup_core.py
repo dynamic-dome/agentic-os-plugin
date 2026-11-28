@@ -30,6 +30,7 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,7 @@ sys.path.insert(0, HERE)
 
 import apply_wrapup as aw  # noqa: E402
 import harvest_state as hs  # noqa: E402
+import identity_store as ids  # noqa: E402
 from harvest_state import TAIL_WRITES_MAX  # noqa: E402
 import contextlib  # noqa: E402
 import store_lock  # noqa: E402
@@ -124,6 +126,15 @@ def _suggested_store(mem, session_id, dirty):
         return None
     return {"store": store, "mem": os.path.join(store, ".agent-memory"), "files": len(paths), "own_files": len(own),
             "examples": sorted(paths.values())[:3]}
+
+
+def _is_live(path, data, live):
+    """True when this dirty marker belongs to the session named by --live-session (by field or file name;
+    the tracker sanitizes the id for the file name, see posttooluse-dirty-tracker.py)."""
+    if not live:
+        return False
+    safe = "".join(c for c in str(live)[:64] if c.isalnum() or c in "-_") or "unknown"
+    return str(data.get("session_id") or "") == str(live) or os.path.basename(path) == f"dirty-{safe}.json"
 
 
 def _is_tail(data):
@@ -276,9 +287,11 @@ def _publish(mem, args, block, section, names):
                         "status": [pre["status"], post["status"]]}}
 
 
-def _projections(mem, project_root, home):
+def _projections(mem, project_root, home, central=None):
+    # 6.2.0: the wrap-up's own central store goes to the projection, so both read the same one (Codex 28.11., 6)
+    extra = ["--central", central] if central else []
     out = {"index": _run_script([os.path.join(HERE, "memory_index_projection.py"), mem,
-                                 "--project-root", project_root, "--home", home], project_root)}
+                                 "--project-root", project_root, "--home", home, *extra], project_root)}
     agents_md = os.path.join(project_root, "AGENTS.md")
     out["bridge"] = (_run_script([os.path.join(HERE, "bridge_projection.py"), mem, "--agents-md", agents_md],
                                  project_root) if os.path.exists(agents_md) else "skipped(no AGENTS.md)")
@@ -300,12 +313,19 @@ def cmd_apply_headless(args):
     if not real:
         return _emit({**base, "status": "skipped(nothing to consolidate)", "marker_written": False}, 0)
     now_ts = time.time()
+    # --live-session (PreCompact hook): the calling session is paused while its hook runs, so its own
+    # marker is exempt from both guards below; every OTHER session must still be inactive and quiet,
+    # because apply_consolidation resets every dirty file of the store.
+    live = args.live_session
+    if live:
+        base["live_session"] = live
+    others = [(p, d) for p, d in dirty if not _is_live(p, d, live)]
     # Activity from the marker fields, the mtime only as fallback: a harvest or stale stamp
     # rewrites old markers and must never make them look active. Tail or not: "maybe running".
-    newest = max(hs.last_activity(d, os.path.getmtime(p)) for p, d in dirty)
-    if now_ts - newest < args.min_age_minutes * 60:
+    newest = max((hs.last_activity(d, os.path.getmtime(p)) for p, d in others), default=None)
+    if newest is not None and now_ts - newest < args.min_age_minutes * 60:
         return _emit({**base, "status": "skipped(active session)", "marker_written": False}, 0)
-    if not all(hs.is_quiet(d, now_ts, hs.transcript_mtime(d), args.quiet_hours) for _, d in dirty):
+    if not all(hs.is_quiet(d, now_ts, hs.transcript_mtime(d), args.quiet_hours) for _, d in others):
         # Store level, all or nothing: apply_consolidation resets every dirty file and sets
         # last_wrapup, so one session that has not provably ended defers the whole store.
         return _emit({**base, "status": "deferred(store not quiet)", "marker_written": False}, 0)
@@ -390,7 +410,7 @@ def cmd_apply_headless(args):
         wiki_note = write_session_note(wiki_root, project, date, iterations, enabled=bool(cfg.get("sync_enabled")),
                                        threshold=cfg.get("session_note_threshold", 1))
 
-    projections = _projections(mem, project_root, args.home)
+    projections = _projections(mem, project_root, args.home, ids.resolve_store(args.identity_store, os.environ)[0])
 
     try:  # step 9: marker LAST
         with store_lock.store_lock(mem):
@@ -413,7 +433,7 @@ IGNORED_KEYS = ("identity", "user_candidates")
 IGNORED_HANDOFF_PATTERNS = "summary.handoff.active_patterns"  # pattern field of the old Handoff Mode (6.0.2)
 # The Pflegelauf sections belong to /agentic-os:maintain: a stamp from wrap-up would reset the trigger (final review M1).
 MAINTAIN_KEYS = ("learning_updates", "pflegelauf_stamp")
-RULE_TAGS = {"regel", "rule", "verfassung", "constitution"}
+RULE_TAGS = aw.RULE_TAGS  # 6.2.0 (Codex round 5): the writer's set, plural tags included, for cap and routing
 FOLLOWUP_KEYS = {"date", "session_id", "bridge_decisions", "rule_explanations", "rule_releases", "corrections",
                  "user_md_supersede", "user_md_retire"}
 
@@ -449,6 +469,71 @@ def _read_plan():
     except (OSError, ValueError) as exc:
         return None, f"unreadable plan: {exc}"
     return (plan, None) if isinstance(plan, dict) else (None, "plan must be a JSON object")
+
+
+def central_store(args):
+    """6.2.0: the central store (identity_store.resolve_store: --identity-store, $AGENTIC_OS_IDENTITY_STORE, ~/.agent-memory)
+    when it holds a learnings.json, else None. Machine-wide knowledge (Codex memory, Vorlieben) is written there."""
+    path, _ = ids.resolve_store(args.identity_store, os.environ)
+    return path if os.path.isfile(os.path.join(path, "learnings", "learnings.json")) else None
+
+
+def split_vorlieben(learnings):
+    """-> (learnings that stay in the project, the ones for the central store). A learning goes central when it
+    carries the tag `vorliebe` and no project-local reference (`duplicate_of` names a project id; in the central
+    store the same id is another row - Codex 28.11., blocker 5). Order kept, rows that are no dict stay."""
+    def central(x):
+        if not (isinstance(x, dict) and isinstance(x.get("tags"), list) and "vorliebe" in x["tags"]):
+            return False
+        # Codex round 4: a rule-class learning stays with its store's rule gate, and a source that names a project
+        # id (derived_from "L12", "D-3", ...) would point at another row in the central store
+        local_ref = any(re.fullmatch(r"[A-Z]{1,3}-?\d+", str(d).strip()) for d in (x.get("derived_from") or []))
+        return not (x.get("duplicate_of") or local_ref or _is_rule(x))
+    return [x for x in learnings if not central(x)], [x for x in learnings if central(x)]
+
+
+def _missing_in_store(mem, vorlieben):
+    """The vorlieben with no live row of the same text in the store, or None when the store is unreadable. Only a
+    live row counts (Codex rounds 2 and 3): the applier also skips a learning as duplicate of a superseded row."""
+    try:
+        rows = aw.load_json(mem, "learnings/learnings.json", [])
+    except (aw.PlanError, OSError, ValueError):
+        return None
+    # Codex round 6: only a live row that IS a vorliebe counts (a codex candidate with the same text would swallow it)
+    have = {aw.norm(r.get("text")) for r in rows if isinstance(r, dict) and not r.get("superseded_by")
+            and "vorliebe" in (r.get("tags") if isinstance(r.get("tags"), list) else [])}
+
+    def storable(v):  # the applier's own condition (apply_learnings), rule exception included (Codex round 4)
+        imp = v.get("importance", 3)
+        low = isinstance(imp, int) and not isinstance(imp, bool) and imp < aw.LEARNING_MIN_IMPORTANCE
+        return not low or v.get("rule_class") is True or bool(
+            aw.RULE_TAGS & {str(t).lower() for t in (v.get("tags") or [])})
+    return [v for v in vorlieben if storable(v) and aw.norm(v.get("text")) not in have]
+
+
+def apply_vorlieben(central, vorlieben, date, session_id, args, project_root):
+    """Learnings-only plan into the central store, run BEFORE the project's applier (Codex 28.11., blocker 4).
+    -> (status, added, detail): "ok" (written or deduplicated there), "refused" (the central applier stopped
+    before its first byte - the caller puts the rows back into the project plan), "error" (state unclear: some
+    file may be written but the rows are not all there - the caller stops without a marker, a rerun dedups)."""
+    plan = {"date": date, "session_id": session_id, "learnings": vorlieben}
+    dry = ["--dry-run"] if args.dry_run else []
+    rc, out, raw = _child("apply_wrapup.py", [central, "--session-id", session_id, "--central-dir",
+                                              os.path.abspath(args.central_dir), *dry], project_root, plan)
+    if rc == 0 and out:
+        added = int(out.get("tally", {}).get("learnings_added") or 0)
+        missing = [] if args.dry_run else _missing_in_store(central, vorlieben)
+        if missing is None:  # cannot prove the rows are there: stop, a rerun dedups (Codex round 4)
+            return "error", added, "zentraler Store nach dem Schreiben unlesbar"
+        if missing:  # skipped there as duplicate of a superseded or merely similar row: the project keeps it
+            return "partial", added, missing
+        return "ok", added, None
+    reason = _cut((out or {}).get("error") or raw, 200)
+    if out is not None and out.get("files_written") == []:
+        return "refused", 0, reason
+    if not args.dry_run and _missing_in_store(central, vorlieben) == []:
+        return "ok", 0, f"zentraler Store meldete einen Fehler nach dem Schreiben ({reason}), Vorlieben sind dort"
+    return "error", 0, reason
 
 
 def _applier_args(mem, args, session_id):
@@ -713,6 +798,14 @@ def cmd_apply_plan(args):
     store = {k: v for k, v in plan.items() if k not in ("summary", "consolidate", *IGNORED_KEYS)}
     store.update({"date": date, "session_id": session_id})
     learnings, dropped = _apply_cap(plan.get("learnings") or [], args.learnings_cap)
+    capped = list(learnings)  # plan order after the cap: a fallback row goes back to its own position (Codex round 7)
+    # 6.2.0: a Vorliebe of the user holds across projects -> the central store (cap above counts both stores)
+    central = central_store(args)
+    vorlieben, vorlieben_warning = [], None
+    if central is not None and not ids.same_store(mem, central):
+        learnings, vorlieben = split_vorlieben(learnings)
+    elif central is None and split_vorlieben(learnings)[1]:
+        vorlieben_warning = "vorlieben: kein zentraler Store, im Projekt geschrieben"
     if "learnings" in plan:
         store["learnings"] = learnings
     harvest_used = "iterations" not in plan
@@ -724,6 +817,24 @@ def cmd_apply_plan(args):
         warnings.append(f"learnings cap {args.learnings_cap}: {dropped} Learnings mit der niedrigsten Wichtigkeit "
                         "verworfen")
 
+    vorlieben_central, partial_rows = 0, []
+    if vorlieben:
+        status, vorlieben_central, detail = apply_vorlieben(central, vorlieben, date, session_id, args, project_root)
+        if status == "refused":
+            store["learnings"] = capped
+            vorlieben_warning = f"vorlieben: zentraler Store lehnte ab ({detail}), im Projekt geschrieben"
+        elif status == "partial":
+            back = {id(x) for x in detail}
+            central_ok = {id(x) for x in vorlieben} - back
+            store["learnings"] = [x for x in capped if id(x) not in central_ok]
+            partial_rows = detail
+        elif status == "error":
+            return _emit({"ok": False, "mode": "wrap-up", "marker_written": False,
+                          "error": f"vorlieben: zentraler Store, Stand unklar ({detail}); nichts im Projekt "
+                                   "geschrieben, wrap-up erneut ausführen"}, 2)
+        elif detail:
+            vorlieben_warning = f"vorlieben: {detail}"
+
     applier = _applier_args(mem, args, session_id)
     rc, main_out, raw = _child("apply_wrapup.py", [*applier, *(["--dry-run"] if args.dry_run else [])], project_root, store)
     if rc != 0 or not main_out:
@@ -732,6 +843,18 @@ def cmd_apply_plan(args):
     tally = main_out.get("tally", {})
     tally["ignored_sections"] = sorted(set(ignored) | set(tally.get("ignored_sections") or []))
     warnings += tally.get("warnings", [])
+    if partial_rows and not args.dry_run:
+        # Codex round 5: say what really happened. Both writers skip a text a superseded row already carries -
+        # the store's rule that an obsolete learning is not learned again - so "written" is counted, not assumed.
+        lost = _missing_in_store(mem, partial_rows)
+        kept = len(partial_rows) - (len(lost) if lost is not None else len(partial_rows))
+        vorlieben_warning = (f"vorlieben: {len(partial_rows)} im zentralen Store als Dublette übersprungen; "
+                             f"im Projekt als lebende Zeile: {kept}"
+                             + (f", auch dort als Dublette einer abgelösten Zeile verworfen: {len(lost)}" if lost else ""))
+    if vorlieben_warning:
+        warnings.append(vorlieben_warning)
+    if vorlieben:
+        tally["vorlieben_central"] = vorlieben_central
     base = {"ok": True, "mode": "wrap-up", "dry_run": args.dry_run, "project_root": project_root, "date": date,
             "harvest_used": harvest_used, "learnings_dropped_by_cap": dropped,
             "near_duplicates": main_out.get("near_duplicates", {}), "tally": tally}
@@ -742,8 +865,14 @@ def cmd_apply_plan(args):
 
     # Side scripts first. The store lock is never held across a subprocess: each child takes it itself.
     reports = {}
-    rc, _, text = _child("ingest_codex_memory.py", [mem], project_root)
-    reports["codex_ingest"] = text.strip().splitlines()[-1] if rc == 0 and text.strip() else f"failed(exit {rc})"
+    # 6.2.0: Codex memory is one per machine, so it lives once, in the central store, not in every project store.
+    central = central_store(args)
+    if central is None:
+        reports["codex_ingest"] = "skipped(no central store)"
+    else:
+        rc, _, text = _child("ingest_codex_memory.py", [central], project_root)
+        reports["codex_ingest"] = (f"central: {text.strip().splitlines()[-1]}" if rc == 0 and text.strip()
+                                   else f"failed(exit {rc})")
 
     tasks = _open_rows(mem)
     titles = [_cut(t.get("title", "")) for t in tasks]
@@ -789,7 +918,7 @@ def cmd_apply_plan(args):
         wiki_note = write_session_note(wiki_root, project, date, iterations, enabled=bool(cfg.get("sync_enabled")),
                                        summary=summary, session_id=session_id)
 
-    projections = _projections(mem, project_root, args.home)
+    projections = _projections(mem, project_root, args.home, ids.resolve_store(args.identity_store, os.environ)[0])
 
     result = {**base, "status": "consolidated", "project": project, "handoff": handoff, "wiki_note": wiki_note,
               "wiki_sync_line": _wiki_line(wiki_note), "projections": projections, "reports": reports,
@@ -832,7 +961,7 @@ def cmd_followup(args):
     rc, out, raw = _child("apply_wrapup.py", _applier_args(mem, args, _session_id(args)), project_root, plan)
     if rc != 0 or not out:
         return _emit({**(out or {"error": f"apply_wrapup exit {rc}: {_cut(raw, 300)}"}), "ok": False}, 2)
-    out["projections"] = _projections(mem, project_root, args.home)
+    out["projections"] = _projections(mem, project_root, args.home, ids.resolve_store(args.identity_store, os.environ)[0])
     out["state_hash"] = _run_script([os.path.join(HERE, "preprocess_state.py"), mem, "--write-hash"], project_root)
     return _emit(out, 0)
 
@@ -865,6 +994,9 @@ def main(argv=None):
     a.add_argument("--min-age-minutes", type=int, default=120)
     a.add_argument("--quiet-hours", type=float, default=hs.QUIET_HOURS,
                    help="a session without session_end counts as ended after this long without activity")
+    a.add_argument("--live-session", default=None,
+                   help="headless only (PreCompact hook): this paused session is exempt from the active/quiet "
+                        "guards; every other dirty session must still pass them")
     a.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     if args.cmd == "pre":

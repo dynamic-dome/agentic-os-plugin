@@ -655,6 +655,222 @@ def test_old_sections_ignored():
         shutil.rmtree(env["base"], ignore_errors=True)
 
 
+def _codex_rows(mem):
+    path = os.path.join(mem, "learnings", "learnings.json")
+    rows = json.loads(read(path) or "[]")
+    return [r for r in rows if isinstance(r, dict) and r.get("source_agent") == "codex"]
+
+
+def test_codex_central():
+    print("=== 6.2.0: codex ingest goes to the central store only ===")
+    fixture = os.path.join(ROOT, "tests", "fixtures", "codex-memory-summary.md")
+    env = setup()
+    try:
+        codex = os.path.join(env["base"], "codex-memories")
+        os.makedirs(codex)
+        shutil.copy(fixture, os.path.join(codex, "memory_summary.md"))
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), "[]")
+        child_env = {**ENV, "AGENTIC_OS_CODEX_MEMORIES": codex}
+        args = [sys.executable, CORE, "apply", "--mem", env["mem"], "--session-id", SID, "--central-dir", env["central"],
+                "--home", env["home"], "--identity-store", central]
+        p = subprocess.run(args, input=json.dumps(plan()).encode("utf-8"), capture_output=True, timeout=180, env=child_env)
+        out = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+        check(p.returncode == 0 and out.get("ok"), f"apply exits 0 {p.returncode} {str(out)[:300]}")
+        check(_codex_rows(env["mem"]) == [], f"project store gets no codex rows {len(_codex_rows(env['mem']))}")
+        check(len(_codex_rows(central)) == 5, f"central store gets the 5 fixture rows {len(_codex_rows(central))}")
+        check(str(out.get("reports", {}).get("codex_ingest", "")).startswith("central: "),
+              f"report names the central store {out.get('reports', {}).get('codex_ingest')}")
+
+        # a session in the home folder: project store == central store -> one ingest, same result
+        home_env = setup()
+        try:
+            put(os.path.join(home_env["mem"], "learnings", "learnings.json"), "[]")
+            args = [sys.executable, CORE, "apply", "--mem", home_env["mem"], "--session-id", SID, "--central-dir",
+                    home_env["central"], "--home", home_env["home"], "--identity-store", home_env["mem"]]
+            p = subprocess.run(args, input=json.dumps(plan()).encode("utf-8"), capture_output=True, timeout=180,
+                               env=child_env)
+            out = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+            check(p.returncode == 0 and len(_codex_rows(home_env["mem"])) == 5,
+                  f"home session: one ingest into the shared store {len(_codex_rows(home_env['mem']))}")
+        finally:
+            shutil.rmtree(home_env["base"], ignore_errors=True)
+
+        # no central store -> skipped, the project store still gets nothing
+        none_env = setup()
+        try:
+            args = [sys.executable, CORE, "apply", "--mem", none_env["mem"], "--session-id", SID, "--central-dir",
+                    none_env["central"], "--home", none_env["home"],
+                    "--identity-store", os.path.join(none_env["base"], "fehlt", ".agent-memory")]
+            p = subprocess.run(args, input=json.dumps(plan()).encode("utf-8"), capture_output=True, timeout=180,
+                               env=child_env)
+            out = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+            check(p.returncode == 0 and _codex_rows(none_env["mem"]) == []
+                  and out.get("reports", {}).get("codex_ingest") == "skipped(no central store)",
+                  f"no central store: skipped, nothing in the project {out.get('reports', {}).get('codex_ingest')}")
+        finally:
+            shutil.rmtree(none_env["base"], ignore_errors=True)
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+
+def _texts(mem):
+    return [r.get("text") for r in json.loads(read(os.path.join(mem, "learnings", "learnings.json")) or "[]")
+            if isinstance(r, dict)]
+
+
+def _apply(env, p, identity_store):
+    args = [sys.executable, CORE, "apply", "--mem", env["mem"], "--session-id", SID, "--central-dir", env["central"],
+            "--home", env["home"], "--identity-store", identity_store]
+    proc = subprocess.run(args, input=json.dumps(p, ensure_ascii=False).encode("utf-8"), capture_output=True,
+                          timeout=180, env=ENV)
+    try:
+        return proc.returncode, json.loads(proc.stdout.decode("utf-8", "replace"))
+    except ValueError:
+        return proc.returncode, {"_raw": proc.stdout.decode("utf-8", "replace")[-600:]}
+
+
+def test_vorlieben_central():
+    print("=== 6.2.0: learnings tagged vorliebe go to the central store ===")
+    pref = "Der Nutzer will Ergebnisse kurz, weil er sie unterwegs liest"
+    plain = "Der Hook braucht einen Timeout von 15 Sekunden auf langsamen Platten"
+    p = plan(learnings=[learning(pref, 4, tags=["vorliebe"]), learning(plain, 3)])
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), "[]")
+        rc, out = _apply(env, p, central)
+        check(rc == 0 and out.get("ok"), f"apply exits 0 {rc} {str(out)[:300]}")
+        check(_texts(central) == [pref], f"the vorliebe lands in the central store {_texts(central)}")
+        check(_texts(env["mem"]) == [plain], f"the plain learning stays in the project {_texts(env['mem'])}")
+        check(out.get("tally", {}).get("vorlieben_central") == 1, f"tally counts it {out.get('tally', {}).get('vorlieben_central')}")
+
+        other = setup()
+        try:
+            rc, out = _apply(other, plan(learnings=[learning(pref, 4, tags=["vorliebe"])]), central)
+            check(rc == 0 and _texts(central) == [pref], f"same vorliebe from another project: deduplicated {_texts(central)}")
+        finally:
+            shutil.rmtree(other["base"], ignore_errors=True)
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    env = setup()
+    try:
+        rc, out = _apply(env, p, os.path.join(env["base"], "fehlt", ".agent-memory"))
+        check(rc == 0 and sorted(_texts(env["mem"])) == sorted([pref, plain]),
+              f"no central store: both stay in the project {_texts(env['mem'])}")
+        check(any("kein zentraler Store" in str(w) for w in out.get("warnings", [])),
+              f"no central store: a warning says so {out.get('warnings')}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # Codex round 1, blocker 4: the central store refuses before its first byte -> the rows go into the project
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), "{kaputt")
+        rc, out = _apply(env, p, central)
+        check(rc == 0 and sorted(_texts(env["mem"])) == sorted([pref, plain])
+              and any("lehnte ab" in str(w) for w in out.get("warnings", [])),
+              f"central refuses: the vorliebe is written into the project {_texts(env['mem'])} {out.get('warnings')}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # JSON written centrally, markdown failed -> the core checks the central file, no duplicate in the project
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), "[]")
+        os.makedirs(os.path.join(central, "learnings", "learnings.md"))  # a folder: rendering fails after the JSON
+        rc, out = _apply(env, p, central)
+        check(rc == 0 and _texts(central) == [pref] and _texts(env["mem"]) == [plain],
+              f"partial central write: the vorliebe is there once, not in the project too {_texts(central)} {_texts(env['mem'])}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # Codex round 3: the central store skips the vorliebe as duplicate of a SUPERSEDED row -> the project keeps it
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), json.dumps([
+            {"id": "L1", "date": "2026-01-01", "text": pref, "importance": 4, "tags": ["vorliebe"],
+             "layer": "long-term", "superseded_by": "obsolete:test"}], ensure_ascii=False))
+        rc, out = _apply(env, p, central)
+        check(rc == 0 and pref in _texts(env["mem"]) and any("übersprungen" in str(w) for w in out.get("warnings", [])),
+              f"duplicate of a superseded central row: written into the project {_texts(env['mem'])} {out.get('warnings')}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # Codex round 6: a live central codex row with the same text (no vorliebe tag) does not swallow the vorliebe
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), json.dumps([
+            {"id": "L1", "date": "2026-01-01", "text": pref, "importance": 2, "tags": ["codex-native", "feedback"],
+             "layer": "short-term", "superseded_by": None, "kind": "feedback", "bridge_status": "candidate",
+             "source_agent": "codex", "derived_from": ["codex:memory_summary:12345678"]}], ensure_ascii=False))
+        rc, out = _apply(env, p, central)
+        check(rc == 0 and pref in _texts(env["mem"]),
+              f"central codex twin: the vorliebe is written into the project {_texts(env['mem'])} {out.get('warnings')}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # Codex round 7: the fallback keeps the plan order - the vorliebe before a same-text plain learning is the row stored
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), json.dumps([
+            {"id": "L1", "date": "2026-01-01", "text": pref, "importance": 2, "tags": ["codex-native"],
+             "layer": "short-term", "superseded_by": None, "kind": "feedback", "bridge_status": "candidate",
+             "source_agent": "codex", "derived_from": ["codex:memory_summary:12345678"]}], ensure_ascii=False))
+        rc, out = _apply(env, plan(learnings=[learning(pref, 4, tags=["vorliebe"]), learning(pref, 4)]), central)
+        rows = json.loads(read(os.path.join(env["mem"], "learnings", "learnings.json")) or "[]")
+        stored = [r for r in rows if r.get("text") == pref]
+        check(rc == 0 and len(stored) == 1 and "vorliebe" in stored[0].get("tags", []),
+              f"fallback order: the stored row is the vorliebe {stored}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # Codex round 4: a vorliebe with a project-local source or a rule tag stays in the project
+    env = setup()
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), "[]")
+        local = learning("Vorliebe mit Projektquelle, weil die Regel hier gilt", 4, tags=["vorliebe"], derived_from=["L1"])
+        rule = learning("Vorliebe als Regel, aber nur hier", 2, tags=["vorliebe", "regel"])
+        # Codex round 5: every rule tag of the writer, plural included, keeps a vorliebe in the project
+        rules = [learning(f"Vorliebe mit Regel-Tag {t} bleibt im Projekt", 4, tags=["vorliebe", t])
+                 for t in ("regeln", "rule", "rules", "verfassung", "constitution")]
+        rc, out = _apply(env, plan(learnings=[local, rule, *rules]), central)
+        check(rc == 0 and _texts(central) == [] and local["text"] in _texts(env["mem"]),
+              f"local source / rule tag: nothing central, the project keeps them {_texts(central)} {_texts(env['mem'])}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    # blocker 5: a vorliebe that names a project id as duplicate_of stays in the project
+    env = setup(json.dumps([{"id": "L1", "date": "2026-01-01", "text": "Vorhandene Projekt-Vorliebe", "importance": 4,
+                             "tags": ["vorliebe"], "layer": "long-term"}]))
+    try:
+        central = os.path.join(env["base"], "zentral", ".agent-memory")
+        put(os.path.join(central, "learnings", "learnings.json"), json.dumps([
+            {"id": "L1", "date": "2026-01-01", "text": "Ganz andere zentrale Zeile", "importance": 3, "tags": [],
+             "layer": "long-term"}]))
+        dup = learning("Vorhandene Projekt-Vorliebe, leicht anders", 4, tags=["vorliebe"], duplicate_of="L1")
+        rc, out = _apply(env, plan(learnings=[dup]), central)
+        check(rc == 0 and _texts(central) == ["Ganz andere zentrale Zeile"],
+              f"duplicate_of with a project id: nothing lands in the central store {_texts(central)} {str(out)[:200]}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+    env = setup()
+    try:
+        rc, out = _apply(env, p, env["mem"])
+        check(rc == 0 and sorted(_texts(env["mem"])) == sorted([pref, plain]) and not out.get("tally", {}).get("vorlieben_central"),
+              f"home session (project == central): one store, both rows {_texts(env['mem'])}")
+    finally:
+        shutil.rmtree(env["base"], ignore_errors=True)
+
+
 def main():
     if not GIT:
         print("SKIPPED: git not found")
@@ -671,6 +887,8 @@ def main():
         test_wiki_gate()
         test_followup()
         test_cost_trace_windows()
+        test_codex_central()
+        test_vorlieben_central()
     finally:
         shutil.rmtree(PARENT, ignore_errors=True)
     print(f"\n{PASSED}/{TESTS} passed, {ERRORS} failed")

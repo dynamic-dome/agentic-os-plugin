@@ -8,7 +8,7 @@ model: sonnet
 effort: medium
 metadata:
   author: agentic-os
-  version: '5.4'
+  version: '5.5'
   part-of: agentic-os
   layer: core
 ---
@@ -72,7 +72,8 @@ iteration's `summary` or a learning. `apply_wrapup.py` owns the writes to `itera
 **Learnings.** A learning would prevent a future mistake, reveals something non-obvious, or documents a rationale
 not in the code. A preference of the user (how they want to work, be informed or be asked) is a learning once it
 holds beyond this session: write it with its condition or reason, taken from their own words ("X, because Y",
-"X, but only if Y"), and tag it `vorliebe`; the condition is the part a later session cannot reconstruct. Plan at most 3: the core keeps the most important (`learnings_dropped_by_cap`), rule-class
+"X, but only if Y"), and tag it `vorliebe`; the condition is the part a later session cannot reconstruct. The core
+writes `vorliebe` learnings into the central store (`~/.agent-memory`), so every project sees them. Plan at most 3: the core keeps the most important (`learnings_dropped_by_cap`), rule-class
 learnings are exempt. Importance: 5 prevents data loss or a security issue, 4 prevents multi-attempt debugging,
 3 is non-obvious behavior. Below 3 is not stored (min-importance), so do not plan it. `summary`: the rule in one
 sentence, at most 150 characters. `derived_from`: this session's origins or `[]`, never a guess.

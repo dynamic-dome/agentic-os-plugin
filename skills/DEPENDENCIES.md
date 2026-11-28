@@ -146,7 +146,7 @@ stays deliberately on-demand:
 | Covered by the bracket (automatic) | How |
 |---|---|
 | Context restore, health checks, salience learnings, wiki context, Sharepoint pull | bootstrap on request (learnings_top.py / Atlas-RAG, memory-thresholds.sh); the hook's briefing covers the short form |
-| Auto-init (only in git repos, elsewhere via the `auto_init_non_git` option or `/agentic-os:init`), model-visible start briefing (tasks SSoT, recovery, root-drift, handoff head; re-fires after /compact), dirty-state tracking | hooks (2 command hooks; prompt hooks removed 4.21.0) |
+| Auto-init (only in git repos, elsewhere via the `auto_init_non_git` option or `/agentic-os:init`), model-visible start briefing (tasks SSoT, recovery, root-drift, handoff head; re-fires after /compact), dirty-state tracking | hooks (3 command hooks incl. PreCompact headless consolidation 6.1.0; prompt hooks removed 4.21.0) |
 | Iteration logging | wrap-up session-harvest → plan → `scripts/wrapup_core.py` → `scripts/apply_wrapup.py` |
 | Decisions of record | wrap-up decision-scan → plan → `scripts/apply_wrapup.py` |
 | Profile changes (user.md / profile.md) | wrap-up followup `user_md_supersede` / `user_md_retire` (rules in references/judge-rules.md); no harvest since 6.0.0 |

@@ -68,13 +68,32 @@ print(sum(1 for x in hooks if x.get('type') != 'command'))
     else
         fail "hooks.json: $prompt_count non-command hook(s) — prompt hooks were removed in 4.21.0 (dead by construction, see CHANGELOG)"
     fi
-    for ev in UserPromptSubmit PreCompact SessionEnd; do
+    for ev in UserPromptSubmit SessionEnd; do
         if grep -q "\"$ev\"" "$HOOKS"; then
             fail "hooks.json: $ev hook re-added — it cannot do what its prompt promised (4.21.0)"
         else
             pass "hooks.json: no $ev hook"
         fi
     done
+    # PreCompact (6.1.0): allowed only as ONE command hook that runs the headless consolidation
+    # (scripts/precompact-consolidate.py). Its output is compacted away, so it must act, never talk.
+    precompact=$(python3 -c "
+import json, sys
+h = json.load(open(sys.argv[1], encoding='utf-8'))
+hooks = [x for e in h['hooks'].get('PreCompact', []) for x in (e.get('hooks') or [])]
+ok = len(hooks) == 1 and hooks[0].get('type') == 'command' and 'precompact-consolidate.py' in hooks[0].get('command', '')
+print('ok' if ok else ('none' if not hooks else 'bad'))
+" "$HOOKS" 2>/dev/null || echo "?")
+    if [ "$precompact" = "ok" ]; then
+        pass "hooks.json: PreCompact is the one command hook precompact-consolidate.py (6.1.0)"
+    else
+        fail "hooks.json: PreCompact must be exactly one command hook on scripts/precompact-consolidate.py (got: $precompact)"
+    fi
+    if [ -f "$PLUGIN_ROOT/scripts/precompact-consolidate.py" ]; then
+        pass "scripts/precompact-consolidate.py exists"
+    else
+        fail "scripts/precompact-consolidate.py missing (referenced by the PreCompact hook)"
+    fi
 else
     fail "hooks.json not found"
 fi

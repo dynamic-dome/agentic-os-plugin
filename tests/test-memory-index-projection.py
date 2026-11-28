@@ -3,6 +3,7 @@
 Run: python tests/test-memory-index-projection.py  (exit 0 = pass)"""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -440,9 +441,173 @@ def main():
               read(md) == hand, repr(read(md)))
         check("leerer block: no marker left", BEGIN not in read(md) and END not in read(md))
 
+    test_global_section()
+    test_native_path_git()
+
     n = len(FAILURES)
     print(f"=== {n} failure{'s' if n != 1 else ''} ===")
     return 1 if FAILURES else 0
+
+
+def _pref(lid, text, importance=4, **extra):
+    return {"id": lid, "date": "2026-11-20", "text": text, "importance": importance, "tags": ["vorliebe"],
+            "layer": "long-term", "superseded_by": None, **extra}
+
+
+def test_global_section():
+    print("=== 6.2.0: global Vorlieben from the central store ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        mem, md = setup(tmp, [learning("L1", "2026-08-01", "Projekt-Feedback")], memory_body="")
+        central = os.path.join(tmp, "zentral", ".agent-memory")
+        os.makedirs(os.path.join(central, "learnings"))
+        rows = [_pref("L1", "Ergebnisse aufs Handy, weil er unterwegs entscheidet", 5),
+                _pref("L2", "Kurze Freigaben nach begründeter Empfehlung"),
+                _pref("L3", "Abgelöst", superseded_by="L2"),
+                {"id": "L4", "date": "2026-11-01", "text": "Codex-Vorliebe freigegeben", "importance": 2, "tags": [],
+                 "kind": "feedback", "bridge_status": "approved", "source_agent": "codex", "superseded_by": None},
+                {"id": "L5", "date": "2026-11-01", "text": "Nur ein Learning", "importance": 5, "tags": [],
+                 "superseded_by": None},
+                _pref("L6", "Regelklasse bleibt draußen", rule_class=True)]
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False)
+        p = run([mem, "--memory-md", md, "--central", central], cwd=tmp)
+        txt = read(md)
+        check("global: exit 0", p.returncode == 0, p.stderr[:300])
+        check("global: heading inside the block", "Global (zentraler Store):" in txt
+              and txt.index("Global (zentraler Store):") < txt.index(END), txt)
+        glob = txt[txt.index("Global (zentraler Store):"):txt.index(END)]
+        check("global: vorlieben only (codex feedback stays in its project), importance first",
+              [l.split("]")[0][3:] for l in glob.split("\n") if l.startswith("- [")] == ["home:L1", "home:L2"],
+              glob)
+        check("global: superseded, plain learning and rule class left out",
+              "Abgelöst" not in glob and "Nur ein Learning" not in glob and "Regelklasse" not in glob, glob)
+        check("global: project feedback still listed", "Projekt-Feedback" in txt)
+
+        many = [_pref(f"L{i}", f"Vorliebe {i}") for i in range(1, 8)]
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump(many, f, ensure_ascii=False)
+        run([mem, "--memory-md", md, "--central", central], cwd=tmp)
+        glob = read(md)[read(md).index("Global (zentraler Store):"):read(md).index(END)]
+        check("global: cap 5 plus overflow line", sum(1 for l in glob.split("\n") if l.startswith("- [home:")) == 5
+              and "2 weitere" in glob, glob)
+
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump([_pref("L1", "Vorliebe im Home-Store", 3),
+                       {"id": "L2", "date": "2026-11-01", "text": "Freigegebenes Feedback", "importance": 4,
+                        "tags": ["vorliebe"], "kind": "feedback", "bridge_status": "approved", "superseded_by": None}],
+                      f, ensure_ascii=False)
+        home_md = os.path.join(tmp, "home-memory", "MEMORY.md")
+        p = run([central, "--memory-md", home_md, "--central", central], cwd=tmp)
+        txt = read(home_md)
+        check("global: the central store's own block shows its vorlieben once",
+              "Vorliebe im Home-Store" in txt and txt.count("Freigegebenes Feedback") == 1, txt)
+
+        before = read(md)
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            f.write("{kaputt")
+        p = run([mem, "--memory-md", md, "--central", central], cwd=tmp)
+        after = read(md)
+        check("global: unreadable central store -> block rebuilt without the global section",
+              p.returncode == 0 and "Global (zentraler Store):" in before and "Global (zentraler Store):" not in after
+              and "Projekt-Feedback" in after and "unlesbar" in p.stdout, p.stdout + after[:300])
+
+    # Codex round 3: vetoes win - a central rejected vorliebe never shows, a project veto (also hidden) keeps a
+    # centrally approved twin out of that project's block
+    with tempfile.TemporaryDirectory() as tmp:
+        veto = {"id": "L1", "date": "2026-10-01", "text": "Codex-Tipp, im Projekt abgelehnt", "importance": 2,
+                "tags": ["codex-native"], "kind": "feedback", "bridge_status": "rejected", "source_agent": "codex",
+                "derived_from": ["codex:memory_summary:abcd1234"], "superseded_by": "moved:central"}
+        mem, md = setup(tmp, [veto, learning("L2", "2026-08-01", "Projekt-Feedback")], memory_body="")
+        central = os.path.join(tmp, "zentral", ".agent-memory")
+        os.makedirs(os.path.join(central, "learnings"))
+        rows = [{"id": "L1", "date": "2026-10-01", "text": "Codex-Tipp, im Projekt abgelehnt", "importance": 2,
+                 "tags": [], "kind": "feedback", "bridge_status": "approved", "source_agent": "codex",
+                 "superseded_by": None},
+                {"id": "L2", "date": "2026-10-01", "text": "Umformuliert, gleiche Herkunft", "importance": 2,
+                 "tags": [], "kind": "feedback", "bridge_status": "approved", "source_agent": "codex",
+                 "derived_from": ["codex:memory_summary:abcd1234"], "superseded_by": None},
+                {"id": "L5", "date": "2026-10-01", "text": "Codex-Tipp, im Projekt abgelehnt worden", "importance": 2,
+                 "tags": [], "kind": "feedback", "bridge_status": "approved", "source_agent": "codex",
+                 "derived_from": ["codex:memory_summary:ffff0000"], "superseded_by": None},
+                _pref("L6", "Ein ausführlicher Text, der mit dem Veto kaum Wörter teilt und lang genug ist",
+                      summary="Codex-Tipp, im Projekt abgelehnt"),
+                _pref("L3", "Zentral abgelehnte Vorliebe", bridge_status="rejected"),
+                _pref("L4", "Gültige Vorliebe")]
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False)
+        run([mem, "--memory-md", md, "--central", central], cwd=tmp)
+        txt = read(md)
+        check("veto: project veto keeps the approved twin out (same text, same provenance, rewording)",
+              "im Projekt abgelehnt" not in txt and "gleiche Herkunft" not in txt
+              and "abgelehnt worden" not in txt and "ausführlicher Text" not in txt, txt)
+        check("veto: a centrally rejected vorliebe never shows", "Zentral abgelehnte" not in txt, txt)
+        check("veto: the valid vorliebe still shows", "Gültige Vorliebe" in txt, txt)
+        run([central, "--memory-md", os.path.join(tmp, "h", "MEMORY.md"), "--central", central], cwd=tmp)
+        check("veto: the central rejected vorliebe stays out of the home block too",
+              "Zentral abgelehnte" not in read(os.path.join(tmp, "h", "MEMORY.md")))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mem, md = setup(tmp, [], memory_body="- [x](x.md) — hand\n")
+        central = os.path.join(tmp, "zentral", ".agent-memory")
+        os.makedirs(os.path.join(central, "learnings"))
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump([_pref("L1", "Einzige Vorliebe")], f, ensure_ascii=False)
+        p = run([mem, "--memory-md", md, "--central", central], cwd=tmp)
+        check("global: a project without own rows still gets the block",
+              "Einzige Vorliebe" in read(md) and read(md).endswith("- [x](x.md) — hand\n"), read(md))
+
+
+def test_native_path_git():
+    print("=== 6.2.0: native memory path per git repository (F11) ===")
+    import shutil as _sh
+    sys.path.insert(0, os.path.join(PLUGIN_ROOT, "scripts"))
+    import memory_index_projection as mip
+    git = _sh.which("git")
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        plain = os.path.join(tmp, "ohne-git")
+        os.makedirs(plain)
+        expected = os.path.join(home, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(plain)),
+                                "memory", "MEMORY.md")
+        check("native path: no git -> today's path", mip.native_memory_md(plain, home) == expected,
+              mip.native_memory_md(plain, home))
+        if not git:
+            print("  SKIP: git not found")
+            return
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(repo)
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"],
+                     ["worktree", "add", "-q", os.path.join(tmp, "wt"), "-b", "wt"]):
+            subprocess.run([git, "-C", repo, *args], check=True, capture_output=True, env=env)
+        main_path = mip.native_memory_md(repo, home)
+        check("native path: repo root unchanged",
+              main_path == os.path.join(home, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(repo)),
+                                        "memory", "MEMORY.md"), main_path)
+        check("native path: worktree shares the repo's directory",
+              mip.native_memory_md(os.path.join(tmp, "wt"), home) == main_path, mip.native_memory_md(os.path.join(tmp, "wt"), home))
+        os.environ["GIT_DIR"] = os.path.join(tmp, "fremd", ".git")
+        try:
+            check("native path: an inherited GIT_DIR is ignored", mip.native_memory_md(repo, home) == main_path,
+                  mip.native_memory_md(repo, home))
+        finally:
+            os.environ.pop("GIT_DIR", None)
+        wt_mem = os.path.join(tmp, "wt", ".agent-memory")
+        os.makedirs(os.path.join(wt_mem, "learnings"))
+        with open(os.path.join(wt_mem, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump([learning("L1", "2026-08-01", "Worktree-Feedback")], f)
+        p = run([wt_mem, "--project-root", os.path.join(tmp, "wt"), "--home", home], cwd=tmp)
+        check("native path: a worktree store does not write the repo's MEMORY.md",
+              p.returncode == 0 and "skipped" in p.stdout and not os.path.exists(main_path), p.stdout + p.stderr)
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = ""
+        try:
+            check("native path: git missing on PATH -> today's path",
+                  mip.native_memory_md(os.path.join(tmp, "wt"), home).endswith(
+                      re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(os.path.join(tmp, "wt"))) + os.sep + "memory" + os.sep + "MEMORY.md"))
+        finally:
+            os.environ["PATH"] = old
 
 
 if __name__ == "__main__":

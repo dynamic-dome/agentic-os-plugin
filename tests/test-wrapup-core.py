@@ -1174,6 +1174,127 @@ def test_prelude_gaps():
         shutil.rmtree(proj, ignore_errors=True)
 
 
+def _dirty(env, sid):
+    return os.path.join(env["mem"], "working", f"dirty-{sid}.json")
+
+
+def _second(env, sid, seconds):
+    put(_dirty(env, sid), json.dumps({"session_id": sid, "dirty": True, "started": "2000-01-01T00:00:00+00:00",
+                                      "touched_files": [], "write_count": 1}))
+    age(_dirty(env, sid), seconds)
+
+
+def test_live_session():
+    print("=== wrapup_core apply --headless --live-session (6.1.0, PreCompact safety net) ===")
+    env = setup_core(active=True)
+    try:  # the paused calling session itself is exempt from both guards
+        rc, out = run_core(env, "--live-session", "s1")
+        check(rc == 0 and out.get("status") == "consolidated" and out.get("marker_written") is True
+              and out.get("live_session") == "s1",
+              f"live session written 60 s ago -> consolidated {out.get('status')}")
+        d = json.loads(read(_dirty(env, "s1")))
+        check(d.get("dirty") is False and d.get("last_consolidated_by") == "headless",
+              "live session marker reset and stamped headless (later writes are real work, never tail)")
+    finally:
+        cleanup(env)
+
+    env = setup_core(active=True)
+    try:  # the exemption is for the named session only
+        rc, out = run_core(env, "--live-session", "s9")
+        check(out.get("status") == "skipped(active session)", f"other id named -> s1 still guards {out.get('status')}")
+    finally:
+        cleanup(env)
+
+    env = setup_core(active=True)
+    try:  # a parallel session that is still writing must never lose its dirty flag
+        _second(env, "s2", 60)
+        rc, out = run_core(env, "--live-session", "s1")
+        check(out.get("status") == "skipped(active session)"
+              and json.loads(read(_dirty(env, "s2"))).get("dirty") is True
+              and json.loads(read(_dirty(env, "s1"))).get("dirty") is True
+              and not os.path.exists(os.path.join(env["mem"], "consolidation-marker.json")),
+              f"parallel active session -> skipped, nothing written {out.get('status')}")
+    finally:
+        cleanup(env)
+
+    env = setup_core(active=True)
+    try:  # 3 h quiet without session_end is not yet ended
+        _second(env, "s2", 3 * 3600)
+        rc, out = run_core(env, "--live-session", "s1")
+        check(out.get("status") == "deferred(store not quiet)"
+              and json.loads(read(_dirty(env, "s2"))).get("dirty") is True,
+              f"parallel session not provably ended -> deferred {out.get('status')}")
+    finally:
+        cleanup(env)
+
+    env = setup_core(active=True)
+    try:  # an ended parallel session is consolidated together with the live one
+        _second(env, "s2", HOURS_AGO)
+        rc, out = run_core(env, "--live-session", "s1")
+        check(out.get("status") == "consolidated" and sorted(out.get("sessions") or []) == ["s1", "s2"]
+              and json.loads(read(_dirty(env, "s2"))).get("dirty") is False,
+              f"quiet parallel session + live session -> both consolidated {out.get('status')} {out.get('sessions')}")
+    finally:
+        cleanup(env)
+
+
+HOOK = os.path.join(ROOT, "scripts", "precompact-consolidate.py")
+
+
+def run_hook(payload, extra_env=None, raw=None):
+    hook_env = ENV.copy()
+    hook_env.pop("CLAUDE_PROJECT_DIR", None)
+    hook_env.update(extra_env or {})
+    data = raw if raw is not None else json.dumps(payload).encode("utf-8")
+    p = subprocess.run([sys.executable, HOOK], input=data, capture_output=True, timeout=120, env=hook_env)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def test_precompact_hook():
+    print("=== precompact-consolidate.py (PreCompact hook) ===")
+    env = setup_core(active=True)
+    last = os.path.join(env["mem"], "working", "precompact-last.json")
+    try:
+        # the hook calls wrapup_core without --central-dir/--home: point both at the fixture through HOME
+        fake = {"USERPROFILE": env["home"], "HOME": env["home"]}
+        os.makedirs(os.path.join(env["home"], "AI", ".agent-memory"), exist_ok=True)
+        rc, out = run_hook({"session_id": "s1", "cwd": env["proj"], "hook_event_name": "PreCompact",
+                            "trigger": "auto"}, fake)
+        res = json.loads(read(last) or "{}")
+        check(rc == 0 and out == "" and res.get("status") == "consolidated" and res.get("trigger") == "auto",
+              f"hook consolidates the live session, prints nothing {rc} {out!r} {res}")
+        check(json.loads(read(_dirty(env, "s1"))).get("dirty") is False, "hook: dirty flag reset")
+        central = read(os.path.join(env["home"], "AI", ".agent-memory", "session-summary.md"))
+        check("*Projekt: projA*" in central, "hook: central handoff goes to <HOME>/AI (here the fixture home)")
+    finally:
+        cleanup(env)
+
+    env = setup_core(active=True)
+    try:  # both off switches
+        put(os.path.join(env["mem"], "working", "precompact.off"), "")
+        rc, _ = run_hook({"session_id": "s1", "cwd": env["proj"]}, {"HOME": env["home"], "USERPROFILE": env["home"]})
+        check(rc == 0 and json.loads(read(_dirty(env, "s1"))).get("dirty") is True
+              and not os.path.exists(os.path.join(env["mem"], "working", "precompact-last.json")),
+              "precompact.off in working/ -> nothing runs")
+        os.remove(os.path.join(env["mem"], "working", "precompact.off"))
+        rc, _ = run_hook({"session_id": "s1", "cwd": env["proj"]},
+                         {"HOME": env["home"], "USERPROFILE": env["home"], "AGENTIC_OS_PRECOMPACT": "off"})
+        check(rc == 0 and json.loads(read(_dirty(env, "s1"))).get("dirty") is True, "AGENTIC_OS_PRECOMPACT=off -> nothing runs")
+    finally:
+        cleanup(env)
+
+    plain = tempfile.mkdtemp(prefix="wrapupcore-plain-")
+    try:  # no store, broken stdin, no session id: exit 0, no output, no store created
+        rc1, o1 = run_hook({"session_id": "s1", "cwd": plain})
+        rc2, o2 = run_hook(None, raw=b"\xff{kaputt")
+        rc3, o3 = run_hook({"cwd": plain})
+        check((rc1, rc2, rc3) == (0, 0, 0) and (o1, o2, o3) == ("", "", "")
+              and not os.path.exists(os.path.join(plain, ".agent-memory")),
+              "fail-soft: no store / broken stdin / no session id -> exit 0, silent, no auto-init")
+    finally:
+        shutil.rmtree(plain, ignore_errors=True)
+
+
 def main():
     if not GIT:
         print("SKIPPED: git not found")
@@ -1185,6 +1306,8 @@ def main():
     test_handoff_lock_timeout()
     test_wikinote()
     test_core()
+    test_live_session()
+    test_precompact_hook()
     test_nightly()
     test_collision()
     test_silent_failures()

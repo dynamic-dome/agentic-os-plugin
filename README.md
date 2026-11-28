@@ -39,8 +39,8 @@ Once 30 new learnings have piled up since the last run, the briefing says a **Pf
 `/agentic-os:maintain` lets the agent mark duplicates and outdated learnings, group related ones under a
 rule and report one line per verdict. Nothing is deleted.
 
-Everything in between is normal Claude Code work. Two command hooks do bookkeeping only (the briefing at
-start, a dirty-tracker after edits). No hook calls a language model.
+Everything in between is normal Claude Code work. Three command hooks do bookkeeping only (the briefing at
+start, a dirty-tracker after edits, the mechanical consolidation before a compaction). No hook calls a language model.
 
 ```
 .agent-memory/

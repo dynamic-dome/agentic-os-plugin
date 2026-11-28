@@ -44,6 +44,161 @@ def load(mem):
         return json.load(f)
 
 
+def codex_row(lid, text, status="candidate", **extra):
+    return {"id": lid, "date": "2026-10-01", "text": text, "importance": 2, "tags": ["codex-native", "learning"],
+            "layer": "short-term", "superseded_by": None, "last_relevant": "2026-10-01",
+            "derived_from": ["codex:memory_summary:" + __import__("hashlib").sha1(text.encode("utf-8")).hexdigest()[:8]],
+            "bridge_status": status,
+            "source_agent": "codex", "kind": "learning", "origin": "agent", **extra}
+
+
+def store_at(tmp, name, rows):
+    mem = os.path.join(tmp, name, ".agent-memory")
+    os.makedirs(os.path.join(mem, "learnings"), exist_ok=True)
+    with open(os.path.join(mem, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False)
+    return mem
+
+
+def raw_bytes(mem):
+    with open(os.path.join(mem, "learnings", "learnings.json"), "rb") as f:
+        return f.read()
+
+
+def release(mem, central, *extra, cwd):
+    p = run([mem, "--release-copies", "--central", central, *extra], cwd=cwd)
+    try:
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = {"_raw": p.stdout[-400:], "_err": p.stderr[-400:]}
+    return p.returncode, out
+
+
+def test_release_copies():
+    print("=== 6.2.0: --release-copies hides codex copies without an owner decision ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        central = store_at(tmp, "zentral", [codex_row("L1", "Ein zentraler Tipp")])
+        proj = store_at(tmp, "proj", [
+            {"id": "L1", "date": "2026-09-01", "text": "Projekt-Learning bleibt", "importance": 3, "tags": [],
+             "layer": "short-term", "superseded_by": None},
+            codex_row("L2", "Kandidat aus Codex"),
+            codex_row("L3", "Vom Owner abgelehnt", "rejected", bridge_note="2026-10-02 Owner: nein"),
+            codex_row("L4", "Vom Owner freigegeben", "approved"),
+            codex_row("L5", "Nicht mehr in Codex", "retired"),
+            codex_row("L6", "Schon abgeloest", "retired", superseded_by="L2"),
+            {"id": "L7", "date": "2026-09-01", "text": "Codex-Text ohne Herkunft", "importance": 2, "tags": [],
+             "source_agent": "codex", "superseded_by": None}])
+        before_c, before_p = raw_bytes(central), raw_bytes(proj)
+
+        rc, out = release(proj, central, "--dry-run", cwd=tmp)
+        check("release dry-run exit 0", rc == 0, str(out))
+        check("release dry-run writes nothing", raw_bytes(central) == before_c and raw_bytes(proj) == before_p)
+        check("release dry-run counts", out.get("moved") == 2 and out.get("kept_decision") == ["L4"]
+              and out.get("kept_guarded") == ["L2"], str(out))
+
+        rc, out = release(proj, central, cwd=tmp)
+        prow = {r["id"]: r for r in load(proj)}
+        check("release exit 0", rc == 0 and out.get("ok") is True, str(out))
+        check("a retired copy is moved, text kept; the chain end L2 (L6 points at it) stays",
+              prow["L5"]["superseded_by"] == "moved:central" and prow["L5"]["text"] == "Nicht mehr in Codex"
+              and prow["L2"].get("superseded_by") is None, str({i: prow[i].get("superseded_by") for i in prow}))
+        check("a rejected copy is hidden and keeps its veto",
+              prow["L3"]["superseded_by"] == "moved:central" and prow["L3"]["bridge_status"] == "rejected"
+              and prow["L3"]["bridge_note"] == "2026-10-02 Owner: nein")
+        check("an approved copy stays visible",
+              prow["L4"].get("superseded_by") is None and prow["L4"]["bridge_status"] == "approved")
+        check("own learning and codex text without ingest provenance untouched",
+              prow["L1"].get("superseded_by") is None and prow["L7"].get("superseded_by") is None)
+        check("already superseded row untouched", prow["L6"]["superseded_by"] == "L2")
+        check("row count unchanged", len(prow) == 7)
+        check("the central store is never written", raw_bytes(central) == before_c)
+        check("learnings.md rendered", os.path.exists(os.path.join(proj, "learnings", "learnings.md")))
+
+        rc, out = release(proj, central, cwd=tmp)
+        check("release is idempotent", rc == 0 and out.get("moved") == 0, str(out))
+
+        rc, out = release(central, central, cwd=tmp)
+        check("release refuses the central store itself", rc == 2 and raw_bytes(central) == before_c, str(out))
+        before_p = raw_bytes(proj)
+        rc, out = release(proj, os.path.join(tmp, "fehlt", ".agent-memory"), cwd=tmp)
+        check("release refuses without a central store", rc == 2 and raw_bytes(proj) == before_p, str(out))
+
+    test_release_guards()
+
+
+def test_release_guards():
+    print("=== 6.2.0: --release-copies guards ===")
+    sys.path.insert(0, os.path.join(PLUGIN_ROOT, "scripts"))
+    import ingest_codex_memory as icm
+
+    # members of a live pointer and the whole successor chain of a non-codex row are never hidden
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = store_at(tmp, "proj", [
+            codex_row("L1", "Tipp eins"),
+            codex_row("L2", "Tipp zwei, alte Fassung", "retired", superseded_by="L3"),
+            codex_row("L3", "Tipp zwei, neue Fassung"),
+            {"id": "L4", "date": "2026-10-01", "text": "Zeiger", "kind": "principle", "derived_from": ["L1"],
+             "superseded_by": None, "importance": 4, "tags": []},
+            {"id": "L5", "date": "2026-09-01", "text": "Alt", "superseded_by": "L2", "importance": 3, "tags": []},
+            codex_row("L6", "Codex-Kette a", "retired", superseded_by="L7"),
+            codex_row("L7", "Codex-Kette b")])
+        out = icm.release_copies(proj)
+        prow = {r["id"]: r for r in load(proj)}
+        check("pointer member and chain ends (also of a pure codex chain) are kept",
+              sorted(out["kept_guarded"]) == ["L1", "L3", "L7"] and prow["L1"].get("superseded_by") is None
+              and prow["L3"].get("superseded_by") is None and prow["L7"].get("superseded_by") is None, str(out))
+
+    # the source of a live rule-class learning stays: the rule would lose its evidence
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = store_at(tmp, "proj", [
+            codex_row("L1", "Beleg fuer eine Regel"), codex_row("L2", "Beleg ueber Regel-Tag"), codex_row("L3", "Frei"),
+            {"id": "L4", "date": "2026-10-01", "text": "Regel", "rule_class": True, "derived_from": ["L1"],
+             "superseded_by": None, "importance": 5, "tags": []},
+            {"id": "L5", "date": "2026-10-01", "text": "Regel per Tag", "derived_from": ["L2"],
+             "superseded_by": None, "importance": 5, "tags": ["regel"]}])
+        out = icm.release_copies(proj)
+        check("sources of rule-class learnings are kept", sorted(out["kept_guarded"]) == ["L1", "L2"]
+              and out["moved"] == 1, str(out))
+
+    # Codex round 6: the ingest's pass 3 does not retire a guarded row (source of a live rule here)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = codex_row("L1", "Use cached data for daily reports.")
+        mem = store_at(tmp, "zentral", [
+            src, {"id": "L2", "date": "2026-10-01", "text": "Regel", "rule_class": True, "derived_from": ["L1"],
+                  "superseded_by": None, "importance": 5, "tags": []}])
+        codex = os.path.join(tmp, "codex-memories")
+        os.makedirs(codex)
+        with open(os.path.join(codex, "memory_summary.md"), "w", encoding="utf-8") as f:
+            f.write("## General Tips\n\n- Use cached data for weekly reports.\n")
+        p = run([mem, "--codex-memories", codex], cwd=tmp)
+        rows = {r["id"]: r for r in load(mem)}
+        check("ingest pass 3 keeps the source of a live rule", p.returncode == 0
+              and rows["L1"].get("superseded_by") is None and rows["L1"]["bridge_status"] == "candidate"
+              and "1 guarded" in p.stdout, p.stdout + str(rows["L1"]))
+
+    # JSON written, markdown failed: the next run repairs learnings.md
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = store_at(tmp, "proj", [codex_row("L1", "Tipp fuer die Markdown-Probe")])
+        real_render = icm.render_learnings_md
+
+        def broken(*args, **kwargs):
+            raise OSError("simulierte Dateisperre")
+
+        icm.render_learnings_md = broken
+        try:
+            try:
+                icm.release_copies(proj)
+                raised = False
+            except OSError:
+                raised = True
+        finally:
+            icm.render_learnings_md = real_render
+        check("forced markdown failure: JSON already moved", raised and load(proj)[0]["superseded_by"] == "moved:central")
+        out = icm.release_copies(proj)
+        check("rerun renders learnings.md", out["moved"] == 0
+              and os.path.exists(os.path.join(proj, "learnings", "learnings.md")))
+
+
 def main():
     print("=== ingest_codex_memory.py tests ===")
     check("script exists", os.path.isfile(SCRIPT))
@@ -277,6 +432,8 @@ def main():
         texts = [r.get("text") for r in load(mem)]
         check("BOM summary: first section is still parsed", p.returncode == 0
               and "Read the summary with utf-8-sig so the heading survives." in texts, p.stdout + p.stderr[:200])
+
+    test_release_copies()
 
     n = len(FAILURES)
     print(f"=== {n} failure{'s' if n != 1 else ''} ===")
