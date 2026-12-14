@@ -1000,7 +1000,7 @@ check(rc == 0 and read_bytes(mem, "identity/user.md") == PRE_MD.replace(OLD.enco
 
 # L2 (Befund S2) Wiederholung mit line_id nach Erfolg ist idempotent
 mem = make_mem()
-LP = sup_plan({"line_id": "UC3", "new_text": "- Antworten ausfuehrlich, mit Beispielen", "reason": "Dominic: lieber ausfuehrlich",
+LP = sup_plan({"line_id": "UC3", "new_text": "- Antworten ausfuehrlich, mit Beispielen", "reason": "Owner: lieber ausfuehrlich",
                "plain": PLAIN, "quote": SUP_QUOTE})
 rc1, _ = run(mem, LP)
 before = snapshot(mem)

@@ -32,6 +32,12 @@ def read_raw(path):
     return bom, body, ("\r\n" if "\r\n" in body else "\n")
 
 
+def clean_text(text):
+    """Text that UTF-8 cannot encode (a lone surrogate from a hand-edited store) becomes '?' instead
+    of aborting the projection before the write (Codex 6.2.1 round 6)."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def with_eol(text, eol):
     return text.replace("\n", eol) if eol != "\n" else text
 
@@ -166,6 +172,33 @@ def anchor_ok(anchor):
     return False
 
 
+def pointer_members(ptr):
+    """The members of a pointer as ONE reading for gate, choice and output: a missing or null
+    derived_from is no members, a list of strings is the members; any other form (a bare string,
+    a number, false, an object, a list holding a non-string) returns None, and the gate hides such
+    a pointer (Codex 6.2.1 rounds 7-8). apply_wrapup writes only lists of strings."""
+    der = ptr.get("derived_from")
+    if der is None:
+        return []
+    if isinstance(der, list) and all(isinstance(m, str) for m in der):
+        return list(der)
+    return None
+
+
+def gate_lookup(rows):
+    """id -> row for the gate. str() lets ids collide (None/"None", 1/"1"): the last row wins as in
+    the pointer choice, but an unreleased rule-class row always holds its key, so no later row under
+    the same key can hide it (Codex 6.2.1 rounds 3-4 and 8). Used by both projections."""
+    table = {str(e.get("id")): e for e in rows if isinstance(e, dict)}
+    for e in rows:
+        if not isinstance(e, dict) or e.get("rule_class") is not True:
+            continue
+        rel = e.get("release")
+        if (rel.get("status") if isinstance(rel, dict) else None) != "released":
+            table[str(e.get("id"))] = e
+    return table
+
+
 def gated_pointer(ptr, by_id):
     """True when a pointer folds a LOCAL rule-class learning the owner has not released.
 
@@ -174,10 +207,15 @@ def gated_pointer(ptr, by_id):
     MEMORY.md through the `principles` section without second-model explanation and
     owner release (DCO #10057 (1)). `apply_wrapup.validate_principles` refuses such a
     plan; this guard catches rows written by hand or released-then-rejected later."""
-    for m in (ptr.get("derived_from") or []):
-        row = by_id.get(str(m)) if isinstance(m, str) else None
+    members = pointer_members(ptr)
+    if members is None:
+        return True   # a derived_from the gate cannot read hides the pointer (fail closed)
+    for m in members:
+        row = by_id.get(m)
+        rel = row.get("release") if isinstance(row, dict) else None
+        # a malformed release (not an object) counts as not released instead of aborting
         if (isinstance(row, dict) and row.get("rule_class") is True
-                and (row.get("release") or {}).get("status") != "released"):
+                and (rel.get("status") if isinstance(rel, dict) else None) != "released"):
             return True
     return False
 

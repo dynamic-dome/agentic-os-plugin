@@ -33,7 +33,7 @@ import tempfile
 # Load-limit rule (200 lines / 25 000 bytes) has one home: the native audit;
 # the short-form rule (150 / 200 chars) one in projection_text (shared with AGENTS.md).
 from native_memory_audit import count_lines, load_level
-from projection_text import (BOM, POINTER, gated_pointer, anchor_ok, entry_line, pointer_line, pointer_overflow,
+from projection_text import (BOM, POINTER, clean_text, gate_lookup, gated_pointer, anchor_ok, entry_line, pointer_line, pointer_overflow,
                              read_raw, select_pointers, with_eol)
 from projection_text import UnterminatedBlock
 from projection_text import strip_block as _strip_block
@@ -175,7 +175,7 @@ def load_global(central_mem, project_mem, shown_ids=()):
     vetoed_text, vetoed_prov, vetoed_raw = project_vetoes(project_mem)
     out = []
     for e in rows:
-        if not isinstance(e, dict) or e.get("superseded_by") or e.get("rule_class"):
+        if not isinstance(e, dict) or not _has_id(e) or e.get("superseded_by") or e.get("rule_class"):
             continue
         # Codex round 3: a central veto always wins, and a project's own veto (also on a hidden copy) keeps a
         # centrally approved twin out of that project's block - same text or same ingest provenance
@@ -193,6 +193,19 @@ def load_global(central_mem, project_mem, shown_ids=()):
     return out
 
 
+def _has_id(e):
+    """#10761: a row is addressable only with a real id (non-blank string or int). Without one,
+    `str(e.get("id"))` turned every such row into the key "None": two rows collapsed into one by_id slot, the block
+    printed `[None]`, and `home:None` was shown in the global section. Such rows are left out when reading;
+    learnings.json keeps them untouched."""
+    v = e.get("id")
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, float):
+        return v == v  # any number except NaN (Codex 6.2.1: 1.5 was shown before the fix)
+    return isinstance(v, int) or (isinstance(v, str) and bool(v.strip()))
+
+
 def load_entries(mem_dir):
     """-> (pointers, approved) or None when learnings.json is unreadable. `pointers` is in render
     order (relevance, P3-A) and complete - the block shows the first POINTER_CAP; `approved` holds the
@@ -207,11 +220,17 @@ def load_entries(mem_dir):
     except (OSError, ValueError) as exc:
         print(f"memory-index: learnings.json unreadable: {exc}", file=sys.stderr)
         return None
-    entries = [e for e in (data if isinstance(data, list) else data.get("learnings", []))
-               if isinstance(e, dict) and not e.get("superseded_by")]
-    by_id = {str(e.get("id")): e for e in entries}
-    # a pointer over an unreleased rule-class learning is not shown (gate, DCO #10057)
-    pointers = [e for e in entries if e.get("kind") == "principle" and not gated_pointer(e, by_id)]
+    live = [e for e in (data if isinstance(data, list) else data.get("learnings", []))
+            if isinstance(e, dict) and not e.get("superseded_by")]
+    entries = [e for e in live if _has_id(e)]
+    # the gate and the pointer choice still see EVERY live row, as before #10761 (Codex 6.2.1 round 2):
+    # a rule row with a blank id keeps gating its pointer, and the relevance order does not change.
+    # Only what is LISTED needs a real id.
+    by_id = {str(e.get("id")): e for e in live}
+    # a pointer over an unreleased rule-class learning is not shown (gate, DCO #10057); the gate table
+    # keeps every unreleased rule on its key (gate_lookup, shared with bridge_projection)
+    gate_by_id = gate_lookup(live)
+    pointers = [e for e in entries if e.get("kind") == "principle" and not gated_pointer(e, gate_by_id)]
     # fold only members of pointers that are actually SHOWN (Codex round 2); the cap goes by relevance (P3-A)
     shown, folded, _hidden = select_pointers(pointers, by_id, POINTER_CAP)
     pointers = shown + [p for p in pointers if p not in shown]
@@ -383,7 +402,7 @@ def main(argv):
                 print(warning)
             return 0
 
-        new = assemble_top(bom, strip_block(current) if exists else "", render_block(approved, pointers, global_rows),
+        new = assemble_top(bom, strip_block(current) if exists else "", clean_text(render_block(approved, pointers, global_rows)),
                            eol)
     except UnterminatedBlock:
         # Refuse before the first byte: the file stays exactly as it is.

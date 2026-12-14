@@ -4,6 +4,17 @@ Neueste Eintraege oben. Format: `## [YYYY-MM-DD] Kurztitel`
 
 ---
 
+## [2026-12-14] Release v6.2.1 — MEMORY.md ohne Zeilen ohne id, Freigabegate gehärtet
+
+- **`memory_index_projection.py` liest nur noch Zeilen mit echter id** (nicht leerer String oder Zahl). Bisher machte `str(e.get("id"))` aus jeder Zeile ohne id den Schlüssel „None“: zwei solche Zeilen fielen in einen Platz der id-Zuordnung, der Block druckte `[None]`, und eine zentrale Vorliebe ohne id erschien als `home:None` im Global-Abschnitt. Solche Zeilen bleiben unberührt in `learnings.json`, nur der Block zeigt sie nicht.
+- Dokumentierter Randfall, nicht geändert: Steht der Nachfolger einer abgelösten Zeile hinter der Grenze `CAP = 20`, fehlt im Block sowohl die abgelöste Zeile als auch ihr Nachfolger; der Rückweg bleibt der Atlas und `learnings.json` (Zeile „n weitere approved“).
+- **Freigabegate beider Projektionen gehärtet** (`projection_text.py`). Eine Lesart für Zeiger-Mitglieder (`pointer_members`): fehlendes oder `null` `derived_from` heißt keine Mitglieder, eine Liste aus Strings sind die Mitglieder, jede andere Form (String, Zahl, `false`, Objekt, Liste mit Nicht-String) sperrt den Zeiger. Bisher konnte ein numerisches Mitglied das Gate umgehen, und Gate und Ausgabe lasen einen String verschieden. Eine Gate-Tabelle (`gate_lookup`) für MEMORY.md und AGENTS.md: Kollidieren ids nach `str()` (`None`/`"None"`, `1`/`"1"`), hält jede unfreigegebene Regel ihren Schlüssel; in AGENTS.md fehlte dieser Schutz bisher. Ein `release`-Feld, das kein Objekt ist, gilt als nicht freigegeben, statt die Projektion abzubrechen. Die Zeigerauswahl bleibt für gültige Eingaben wie in 6.2.0.
+- **Kein Abbruch mehr bei nicht kodierbarem Text** (einzelnes Surrogat aus einem von Hand bearbeiteten Store): `clean_text` ersetzt solche Zeichen im erzeugten Block durch `?`, beide Projektionen schreiben weiter.
+- Bekannte Grenzen, unverändert gegenüber 6.2.0 (Folgerelease): Das Gate prüft nur direkte Mitglieder (keine Zeigerketten), nicht die Regel-Markierung des Zeigers selbst und keine abgelösten Regeln; der Global-Abschnitt gibt einen als Vorliebe markierten Zeiger ohne Gate aus; AGENTS.md listet Zeilen ohne id noch. Alle Fälle setzen einen von Hand geänderten Store voraus, `apply_wrapup.py` lehnt diese Formen ab.
+- Tests: neue Prüfungen `test_id_less_rows` in `tests/test-memory-index-projection.py` (zwei Zeilen ohne id, leere id, id `null`, id-lose zentrale Vorliebe; eine Zahl-id wie `1.5` bleibt sichtbar); mit dem alten Skript rot, mit dem neuen grün.
+- Prüfung: neun Codex-Runden ohne PASS; jede gefundene Lücke ist behoben oder oben als bekannte Grenze genannt, ein Vergleichslauf gegen 6.2.0 zeigt für die offenen Grenzen identisches Verhalten. Volle Suite grün.
+- Versionierung: PATCH, weil der Fix kein neues Verhalten bringt, sondern das Verhalten korrigiert. Abweichung von der Regel „Bump im selben Commit wie die erste Änderung“: Der Fix stand ab dem 07.12. ohne Release auf `main`; die Version steht deshalb in einem eigenen Release-Commit nach den Fix-Commits.
+
 ## [2026-11-28] Release v6.2.0 — Gedächtnis zentral
 
 Anlass: Analyse vom 28.11. (Plan `docs/plans/2026-11-28-gedaechtnis-zentral-6.2.0.md`). Das Codex-Gedächtnis gibt es einmal je Rechner, wrap-up kopierte es aber in den Store jedes Projekts: 2.216 lebende Codex-Zeilen in 42 Stores, davon 1.507 abgelehnt, die Atlas und Prelude trotzdem ausspielten. Vorlieben des Nutzers lagen je Projekt.

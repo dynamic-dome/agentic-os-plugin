@@ -19,7 +19,8 @@ def check(name, cond, detail=""):
     if cond:
         print(f"  PASS: {name}")
     else:
-        print(f"  FAIL: {name} {detail}")
+        # detail may hold non-ASCII (e.g. the pointer star); the runner sets no output encoding (cp1252)
+        print(f"  FAIL: {name} {str(detail).encode('ascii', 'backslashreplace').decode()}")
         FAILURES.append(name)
 
 
@@ -442,6 +443,7 @@ def main():
         check("leerer block: no marker left", BEGIN not in read(md) and END not in read(md))
 
     test_global_section()
+    test_id_less_rows()
     test_native_path_git()
 
     n = len(FAILURES)
@@ -460,7 +462,7 @@ def test_global_section():
         mem, md = setup(tmp, [learning("L1", "2026-08-01", "Projekt-Feedback")], memory_body="")
         central = os.path.join(tmp, "zentral", ".agent-memory")
         os.makedirs(os.path.join(central, "learnings"))
-        rows = [_pref("L1", "Ergebnisse aufs Handy, weil er unterwegs entscheidet", 5),
+        rows = [_pref("L1", "Ergebnisse kurz, weil sie unterwegs gelesen werden", 5),
                 _pref("L2", "Kurze Freigaben nach begründeter Empfehlung"),
                 _pref("L3", "Abgelöst", superseded_by="L2"),
                 {"id": "L4", "date": "2026-11-01", "text": "Codex-Vorliebe freigegeben", "importance": 2, "tags": [],
@@ -555,6 +557,150 @@ def test_global_section():
         p = run([mem, "--memory-md", md, "--central", central], cwd=tmp)
         check("global: a project without own rows still gets the block",
               "Einzige Vorliebe" in read(md) and read(md).endswith("- [x](x.md) — hand\n"), read(md))
+
+
+def test_id_less_rows():
+    print("=== rows without an id are left out when reading (#10761) ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        no_id_a = learning("X", "2026-08-05", "Ohne id eins")
+        no_id_b = learning("X", "2026-08-06", "Ohne id zwei")
+        del no_id_a["id"]
+        no_id_b["id"] = None
+        blank = learning("  ", "2026-08-07", "Leere id")
+        pointer = learning("P1", "2026-08-01", "Zeiger mit Mitglied", kind="principle")
+        pointer["derived_from"] = ["F1"]
+        pointer["anchor"] = "agent-regeln.md#^r-test"
+        frac = learning("F3", "2026-08-04", "Mit Bruch-id")
+        frac["id"] = 1.5
+        rows = [learning("F1", "2026-08-02", "Mit id eins"), learning("F2", "2026-08-03", "Mit id zwei"),
+                frac, no_id_a, no_id_b, blank, pointer]
+        mem, md = setup(tmp, rows, memory_body="")
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        txt = read(md)
+        body = txt[txt.index(BEGIN):txt.index(END)]
+        check("id-lose Zeilen: exit 0", p.returncode == 0, p.stdout + p.stderr)
+        check("id-lose Zeilen: kein [None]-Eintrag im Block", "[None]" not in body, body)
+        check("id-lose Zeilen: weder Text noch leere id im Block",
+              not any(t in body for t in ("Ohne id eins", "Ohne id zwei", "Leere id")), body)
+        check("id-lose Zeilen: Zeilen mit id bleiben (F2 steht, F1 im Zeiger gefaltet)",
+              "[F2]" in body and "[P1]" in body and "[F1]" not in body, body)
+        check("id-lose Zeilen: Zahl-id 1.5 bleibt sichtbar", "[1.5]" in body, body)
+        check("id-lose Zeilen: Meldung zaehlt 1 pointer, 2 feedback", "1 pointers, 2 feedback" in p.stdout, p.stdout)
+
+    # the rule gate still sees a rule row with a blank id (Codex 6.2.1 round 2)
+    with tempfile.TemporaryDirectory() as tmp:
+        rule = learning("  ", "2026-08-05", "Regel ohne Freigabe", kind="learning")
+        rule["rule_class"] = True
+        rule["release"] = {"status": "pending"}
+        ptr = learning("P1", "2026-08-01", "Zeiger auf ungepruefte Regel", kind="principle")
+        ptr["derived_from"] = ["  "]
+        ptr["anchor"] = "agent-regeln.md#^r-test"
+        mem, md = setup(tmp, [rule, ptr, learning("F1", "2026-08-02", "Mit id eins")], memory_body="")
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        txt = read(md)
+        body = txt[txt.index(BEGIN):txt.index(END)]
+        check("id-lose Regelzeile sperrt ihren Zeiger weiter", "[P1]" not in body and "[F1]" in body, body)
+
+    # a later row without an id must not hide a rule row whose key collides with it
+    with tempfile.TemporaryDirectory() as tmp:
+        rule = learning("None", "2026-08-05", "Regel mit id None", kind="learning")
+        rule["rule_class"] = True
+        rule["release"] = {"status": "pending"}
+        plain = learning("X", "2026-08-06", "Zeile ohne id", kind="learning")
+        del plain["id"]
+        ptr = learning("P1", "2026-08-01", "Zeiger auf Regel None", kind="principle")
+        ptr["derived_from"] = ["None"]
+        ptr["anchor"] = "agent-regeln.md#^r-test"
+        mem, md = setup(tmp, [rule, plain, ptr, learning("F1", "2026-08-02", "Mit id eins")], memory_body="")
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        txt = read(md)
+        body = txt[txt.index(BEGIN):txt.index(END)]
+        check("Kollision: Zeile ohne id verdeckt die Regel nicht", "[P1]" not in body and "[F1]" in body, body)
+
+    # a later RELEASED rule with a colliding key must not hide an unreleased one either
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = learning("X", "2026-08-05", "Regel ohne Freigabe", kind="learning")
+        pending["id"] = None
+        pending["rule_class"] = True
+        pending["release"] = {"status": "pending"}
+        released = learning("None", "2026-08-06", "Freigegebene Regel", kind="learning")
+        released["rule_class"] = True
+        released["release"] = {"status": "released"}
+        ptr = learning("P1", "2026-08-01", "Zeiger auf None", kind="principle")
+        ptr["derived_from"] = ["None"]
+        ptr["anchor"] = "agent-regeln.md#^r-test"
+        mem, md = setup(tmp, [pending, released, ptr, learning("F1", "2026-08-02", "Mit id eins")], memory_body="")
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        txt = read(md)
+        body = txt[txt.index(BEGIN):txt.index(END)]
+        check("Kollision: freigegebene Regel verdeckt die unfreigegebene nicht", "[P1]" not in body and "[F1]" in body, body)
+
+    # a rule row whose release is not an object must not abort the projection (Codex 6.2.1 round 5)
+    with tempfile.TemporaryDirectory() as tmp:
+        odd = learning("R1", "2026-08-05", "Regel mit kaputtem release", kind="learning")
+        odd["rule_class"] = True
+        odd["release"] = "pending"
+        mem, md = setup(tmp, [odd, learning("F1", "2026-08-02", "Mit id eins")], memory_body="")
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        txt = read(md)
+        check("kaputtes release: Projektion laeuft, F1 steht", p.returncode == 0 and "[F1]" in txt, p.stdout + p.stderr)
+
+    # a lone surrogate in a learning text must not abort the projection (Codex 6.2.1 round 6)
+    with tempfile.TemporaryDirectory() as tmp:
+        mem, md = setup(tmp, [learning("F1", "2026-08-02", "Platzhalter")], memory_body="")
+        # the real store holds the surrogate as a JSON escape (ensure_ascii); write it the same way
+        lj = os.path.join(mem, "learnings", "learnings.json")
+        with open(lj, "w", encoding="utf-8") as f:
+            json.dump([learning("F1", "2026-08-02", "Text mit \ud800 kaputt")], f, ensure_ascii=True)
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        txt = read(md)
+        check("einzelnes Surrogat: Projektion laeuft, F1 steht", p.returncode == 0 and "[F1]" in txt, p.stdout + p.stderr)
+
+    # every derived_from form keeps the gate closed (Codex 6.2.1 round 7: a numeric member slipped past)
+    # round 8: a bare string ("AB") was read whole by the gate but per character by the output, and a
+    # falsy container (0, false, {}) skipped the type check
+    for label, der in (("Zahl", [1]), ("String statt Liste", "1"), ("null-Mitglied", [None]),
+                       ("Objekt statt Liste", {"a": 1}), ("Objekt-Mitglied", [{"id": 1}]), ("bool-Mitglied", [True]),
+                       ("String mehrere Zeichen", "1B"), ("Zahl 0 als Container", 0), ("false als Container", False),
+                       ("leeres Objekt", {}), ("Tupel-artig verschachtelt", [["1"]])):
+        with tempfile.TemporaryDirectory() as tmp:
+            rule = learning("X", "2026-08-05", "Regel ohne Freigabe", kind="learning")
+            rule["id"] = 1
+            rule["rule_class"] = True
+            rule["release"] = {"status": "pending"}
+            ptr = learning("P1", "2026-08-01", "Zeiger", kind="principle")
+            ptr["derived_from"] = der
+            ptr["anchor"] = "agent-regeln.md#^r-test"
+            mem, md = setup(tmp, [rule, ptr, learning("F1", "2026-08-02", "Mit id eins")], memory_body="")
+            p = run([mem, "--memory-md", md], cwd=tmp)
+            txt = read(md)
+            check(f"derived_from {label}: Zeiger gesperrt, Projektion laeuft",
+                  p.returncode == 0 and "[P1]" not in txt and "[F1]" in txt, p.stdout + p.stderr)
+
+    # an id-less row shares no key with another one: two of them must not shadow a row that has an id
+    with tempfile.TemporaryDirectory() as tmp:
+        only = [dict(learning("Z", "2026-08-05", "Nur ohne id")), dict(learning("Z", "2026-08-06", "Auch ohne id"))]
+        for r in only:
+            del r["id"]
+        mem, md = setup(tmp, only, memory_body="")
+        p = run([mem, "--memory-md", md], cwd=tmp)
+        check("nur id-lose Zeilen: kein Block, nichts geschrieben", not os.path.isfile(md) or BEGIN not in read(md),
+              p.stdout)
+
+    # central store: an id-less vorliebe never reaches the global section ("home:None")
+    with tempfile.TemporaryDirectory() as tmp:
+        mem, md = setup(tmp, [learning("L1", "2026-08-01", "Projekt-Feedback")], memory_body="")
+        central = os.path.join(tmp, "zentral", ".agent-memory")
+        os.makedirs(os.path.join(central, "learnings"))
+        loose = _pref("L9", "Vorliebe ohne id")
+        del loose["id"]
+        with open(os.path.join(central, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump([loose, _pref("L8", "Vorliebe mit id")], f, ensure_ascii=False)
+        p = run([mem, "--memory-md", md, "--central", central], cwd=tmp)
+        txt = read(md)
+        check("id-lose Vorliebe: nicht im Global-Abschnitt", "home:None" not in txt and "Vorliebe ohne id" not in txt,
+              txt)
+        check("id-lose Vorliebe: Vorliebe mit id bleibt", "[home:L8]" in txt, txt)
 
 
 def test_native_path_git():

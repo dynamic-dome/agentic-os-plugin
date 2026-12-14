@@ -221,6 +221,39 @@ def main():
 
     foreign = "# AGENTS.md\n\n## Projekt\nFremder Inhalt bleibt.\n"
 
+    # a lone surrogate in an approved text must not abort the projection (Codex 6.2.1 round 6)
+    with tempfile.TemporaryDirectory() as tmp:
+        mem, agents = setup(tmp, [], foreign)
+        # the real store holds the surrogate as a JSON escape (ensure_ascii); write it the same way
+        with open(os.path.join(mem, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+            json.dump([learning("L1", "2026-07-17", "Regel \ud800 kaputt", bridge="approved")], f, ensure_ascii=True)
+        p = run([mem, "--agents-md", agents], cwd=tmp)
+        check("lone surrogate: exit 0, L1 written", p.returncode == 0 and "L1" in read(agents), p.stdout + p.stderr)
+
+    # gate in AGENTS.md: a later row with a colliding key must not hide an unreleased rule, and no
+    # derived_from form may open the gate (Codex 6.2.1 round 8)
+    def gate_rule(rid):
+        r = learning("X", "2026-07-17", "Regel ohne Freigabe")
+        r["id"] = rid
+        r["rule_class"] = True
+        r["release"] = {"status": "pending"}
+        return r
+    cases = [("Kollision 1 / '1'", [gate_rule(1), learning("1", "2026-07-18", "Spaetere Zeile")], ["1"]),
+             ("String mehrere Zeichen", [gate_rule("A")], "AB"),
+             ("Zahl 0 als Container", [gate_rule(0)], 0),
+             ("Zahl als Mitglied", [gate_rule(1)], [1])]
+    for label, rows, der in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            ptr = pointer("P1", [], "regel.md")
+            ptr["derived_from"] = der
+            mem, agents = setup(tmp, [], foreign)
+            with open(os.path.join(mem, "learnings", "learnings.json"), "w", encoding="utf-8") as f:
+                json.dump(rows + [ptr, learning("L9", "2026-07-19", "Sichtbar", bridge="approved")], f)
+            p = run([mem, "--agents-md", agents], cwd=tmp)
+            txt = read(agents)
+            check(f"gate ({label}): P1 hidden, L9 shown",
+                  p.returncode == 0 and "[P1]" not in txt and "L9" in txt, p.stdout + p.stderr)
+
     # 1. keine approved -> AGENTS.md byte-identisch, exit 0
     with tempfile.TemporaryDirectory() as tmp:
         mem, agents = setup(tmp, [learning("L1", "2026-07-16", "kein flag")],

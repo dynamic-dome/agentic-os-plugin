@@ -40,7 +40,7 @@ Runs AFTER Step 7.4: the ids of this session's learnings exist only then.
    PLAN
    ```
    `status` is `approved` or `rejected`; `note` (the technical reason) and `plain` (plain-text-duty)
-   are both required. **`plain` is the text Dominic reads** (owner request 2026-10-27: the plain
+   are both required. **`plain` is the text the owner reads** (owner request 2026-10-27: the plain
    explanation decides whether he can judge a learning): simple German, no jargon, what changes concretely
    for his sessions, at most 600 characters. A missing, empty or longer `plain` rejects the
    whole plan before the first byte. The script stores `bridge_note` = `<date> agent: <note>`

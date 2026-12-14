@@ -25,7 +25,7 @@ import tempfile
 from datetime import datetime, timezone
 
 # Same short-form rule as the MEMORY.md block (150 chars, line <= 200).
-from projection_text import (gated_pointer, BOM, LINE_LIMIT, POINTER, anchor_ok, assemble, bounded_line, entry_line,
+from projection_text import (clean_text, gate_lookup, gated_pointer, BOM, LINE_LIMIT, POINTER, anchor_ok, assemble, bounded_line, entry_line,
                              pointer_line, pointer_overflow, read_raw, select_pointers, shorten)
 from projection_text import UnterminatedBlock
 from projection_text import strip_block as _strip_block
@@ -76,8 +76,9 @@ def load_entries(mem_dir):
                 and e.get("source_agent", "claude") != "codex")   # loop guard (hub spec E3)
 
     # a pointer over an unreleased rule-class learning is not projected (gate, DCO #10057)
+    gate_by_id = gate_lookup(entries)   # an unreleased rule keeps its key (Codex 6.2.1 round 8)
     pointers = [e for e in entries if e.get("kind") == "principle" and projectable(e)
-                and not gated_pointer(e, by_id)]
+                and not gated_pointer(e, gate_by_id)]
     shown_ptrs, folded, _hidden = select_pointers(pointers, by_id, POINTER_CAP)
     pointers = shown_ptrs + [p for p in pointers if p not in shown_ptrs]
     approved = [e for e in entries if e.get("kind") != "principle" and projectable(e)
@@ -215,7 +216,7 @@ def main(argv):
                 print("bridge: no approved learnings or open tasks, nothing to do")
             return 0
 
-        block = render_block(approved, tasks, project_label(args.mem_dir), pointers)
+        block = clean_text(render_block(approved, tasks, project_label(args.mem_dir), pointers))
         new = assemble(bom, strip_block(current) if exists else "", block, eol)
     except UnterminatedBlock:
         # Refuse before the first byte: the file stays exactly as it is.
