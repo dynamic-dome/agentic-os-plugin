@@ -15,8 +15,8 @@ Contract (must never break):
   the session is paused, no tool call can write. Every OTHER dirty session of the store must still
   pass both guards, else the run skips or defers exactly like the night run (apply_consolidation
   resets every dirty file of the store, a running parallel session must never lose its flag).
-- Never headless: learnings, decisions, identity (same as the night run). The judged wrap-up at
-  the end of the session stays the place for those.
+- Mechanical only. Never invoke a judge, advance its cursor or write
+  learnings, decisions or tasks through this hook.
 - Off switch: env AGENTIC_OS_PRECOMPACT=off, or the file .agent-memory/working/precompact.off.
 - The last result lands in .agent-memory/working/precompact-last.json (status only, for debugging).
 """
@@ -59,7 +59,7 @@ def run(data, env=None):
         return None
     cmd = [sys.executable, CORE, "apply", "--headless", "--mem", mem, "--live-session", sid]
     result = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session_id": sid,
-              "trigger": str(data.get("trigger") or "")}
+              "trigger": str(data.get("trigger") or ""), "mode": "headless", "evaluation": "disabled"}
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            stdin=subprocess.DEVNULL, timeout=CORE_TIMEOUT_S, cwd=project_dir,

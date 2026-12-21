@@ -2898,6 +2898,11 @@ def is_central_store(mem, central_dir):
     return own == central
 
 
+def agent_label(agents):
+    labels = {"codex": "Codex", "claude": "Claude Code", "claude-code": "Claude Code"}
+    return " + ".join(sorted({labels[str(a)] for a in agents if str(a) in labels})) or "Unbekannt"
+
+
 def apply_session_summary(mem, plan, dry, touched, tally, central_dir=DEFAULT_CENTRAL_DIR):
     s = plan.get("session_summary")
     if not s:
@@ -2912,7 +2917,7 @@ def apply_session_summary(mem, plan, dry, touched, tally, central_dir=DEFAULT_CE
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     out = [
         "# Last Session", "",
-        f"*Date: {now}*", "*Agent: Claude Code*", "",
+        f"*Date: {now}*", f"*Agent: {agent_label(s.get('source_agents') or [])}*", "",
         "## What Was Done", "",
     ]
     out += [f"- {x}" for x in (s.get("what_was_done") or [])[:10]] or ["- (nothing recorded)"]

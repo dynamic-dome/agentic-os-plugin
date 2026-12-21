@@ -1250,6 +1250,23 @@ def run_hook(payload, extra_env=None, raw=None):
     return p.returncode, p.stdout.decode("utf-8", "replace")
 
 
+def test_agent_label():
+    print("=== agent label in summary and handoff (6.2.2) ===")
+    for agent, label in (("codex", "Codex"), ("claude", "Claude Code"), ("fremd", "Unbekannt")):
+        env = setup_core(active=True)
+        try:
+            marker = json.loads(read(_dirty(env, "s1")))
+            marker["agent"] = agent
+            put(_dirty(env, "s1"), json.dumps(marker))
+            rc, out = run_core(env, "--live-session", "s1")
+            own = read(os.path.join(env["mem"], "session-summary.md"))
+            central = read(os.path.join(env["central"], ".agent-memory", "session-summary.md"))
+            check(rc == 0 and f"*Agent: {label}*" in own and f"*Agent: {label} (headless)*" in central,
+                  f"marker agent {agent!r} -> {label} {out.get('status')}")
+        finally:
+            cleanup(env)
+
+
 def test_precompact_hook():
     print("=== precompact-consolidate.py (PreCompact hook) ===")
     env = setup_core(active=True)
@@ -1266,6 +1283,11 @@ def test_precompact_hook():
         check(json.loads(read(_dirty(env, "s1"))).get("dirty") is False, "hook: dirty flag reset")
         central = read(os.path.join(env["home"], "AI", ".agent-memory", "session-summary.md"))
         check("*Projekt: projA*" in central, "hook: central handoff goes to <HOME>/AI (here the fixture home)")
+        kept = {rel: read(os.path.join(env["mem"], *rel.split("/"))) for rel in env["judge_only"]}
+        tasks = json.loads(read(os.path.join(env["mem"], "context", "open-tasks.json")))
+        check(kept == env["judge_only"] and [t["id"] for t in tasks] == ["T-1"]
+              and (res.get("mode"), res.get("evaluation")) == ("headless", "disabled"),
+              f"hook: mechanical only, learnings, decisions and tasks untouched {res}")
     finally:
         cleanup(env)
 
@@ -1307,6 +1329,7 @@ def main():
     test_wikinote()
     test_core()
     test_live_session()
+    test_agent_label()
     test_precompact_hook()
     test_nightly()
     test_collision()

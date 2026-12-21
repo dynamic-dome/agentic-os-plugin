@@ -21,9 +21,17 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 DEFAULT_PLUGIN_ID = "agentic-os@agentic-os-marketplace"
-DEFAULT_EVENTS = "sessionStart,postToolUse"
+HOOKS_JSON = Path(__file__).resolve().parents[1] / "hooks" / "hooks.json"
+
+
+def default_events() -> str:
+    """Every event of hooks/hooks.json in Codex' camelCase. Read, not listed here: a fixed list missed
+    preCompact when 6.1.0 added it, and the hook stayed off without a word."""
+    names = json.loads(HOOKS_JSON.read_text(encoding="utf-8-sig"))["hooks"]
+    return ",".join(n[0].lower() + n[1:] for n in names)
 
 
 def main() -> int:
@@ -33,12 +41,12 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--plugin-id", default=DEFAULT_PLUGIN_ID)
-    ap.add_argument("--events", default=DEFAULT_EVENTS,
-                    help="comma-separated eventName whitelist (camelCase, e.g. sessionStart,postToolUse)")
+    ap.add_argument("--events", default=None,
+                    help="comma-separated eventName whitelist (camelCase); default: every event in hooks/hooks.json")
     ap.add_argument("--cwd", default=None, help="project dir for hooks/list (default: current dir)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    events = {e.strip() for e in args.events.split(",") if e.strip()}
+    events = {e.strip() for e in (args.events or default_events()).split(",") if e.strip()}
     import os
     cwd = args.cwd or os.getcwd()
 
@@ -91,6 +99,12 @@ def main() -> int:
             return 1
 
         hooks = resp["result"]["data"][0]["hooks"]
+        # A target event Codex does not list is no "all trusted": the hook would simply never run.
+        missing = events - {h.get("eventName") for h in hooks if h.get("pluginId") == args.plugin_id}
+        if missing or not events:
+            print(f"FEHLER: Codex kennt keinen Hook von {args.plugin_id} für: {', '.join(sorted(missing)) or '(keine Events)'}",
+                  file=sys.stderr)
+            return 1
         state_value = {}
         for h in hooks:
             if h.get("pluginId") != args.plugin_id or h.get("eventName") not in events:

@@ -8,7 +8,7 @@ model: sonnet
 effort: medium
 metadata:
   author: agentic-os
-  version: '5.5'
+  version: '5.6'
   part-of: agentic-os
   layer: core
 ---
@@ -31,7 +31,10 @@ central .agent-memory/ knowledge base instead of leaving it in the conversation:
 - Open next steps → `context/open-tasks.json`
 - Handoff snapshot → `session-summary.md` + central handoff
 
-Reject trivial facts. Manual-only — no hook triggers this automatically.
+Reject trivial facts. PreCompact runs only the mechanical headless backup.
+It does not evaluate the dialogue or write learnings, decisions or tasks.
+Run the full wrap-up separately for these. A headless marker does not imply
+a completed content review.
 
 ## The protocol (write-plan)
 

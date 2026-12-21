@@ -481,9 +481,13 @@ BRIEF_LINE=""
 # Stand-Abgleich (T-088, REGELKREISE L1): commits since the summary's date line and open tasks they
 # name - the summary may be older than the repo. Read-only, exit always 0, empty when nothing differs.
 # Own line in the compact block; called here because $PY is only known after the next-steps block.
-if [ -n "$PY" ] && [ -f "$SELF_DIR/reentry_check.py" ] && [ -f "$MEMORY_DIR/session-summary.md" ]; then
-  REENTRY_LINE=$("$PY" "$SELF_DIR/reentry_check.py" "$MEMORY_DIR" "$PROJECT_DIR" 2>/dev/null | tr -d '\r' | head -1)
-  [ -n "$REENTRY_LINE" ] && BRIEF_LINE="${BRIEF_LINE:+$BRIEF_LINE\n}$REENTRY_LINE"
+# 6.2.3: a second line warns about an outdated project-context.md (its stack is quoted above).
+if [ -n "$PY" ] && [ -f "$SELF_DIR/reentry_check.py" ] && [ -d "$MEMORY_DIR" ]; then
+  while IFS= read -r REENTRY_LINE; do
+    case "$REENTRY_LINE" in
+      "Stand-Abgleich: "*|"KONTEXT VERALTET: "*) BRIEF_LINE="${BRIEF_LINE:+$BRIEF_LINE\n}$REENTRY_LINE" ;;
+    esac
+  done < <("$PY" "$SELF_DIR/reentry_check.py" "$MEMORY_DIR" "$PROJECT_DIR" 2>/dev/null | tr -d '\r')
 fi
 # 6.0.0: scaling signals (THRESHOLD: lines) and the Pflegelauf trigger (PFLEGELAUF: line) live in the start
 # briefing only; wrap-up no longer prints them. Only for the store being briefed (started above). Each output line

@@ -6,12 +6,16 @@ whose id a commit subject names - the briefing may be older than the repo.
 
     python reentry_check.py <memory_dir> <project_root> [--json]
 
+A second line warns when context/project-context.md is much older than the last commit (6.2.3): the
+briefing quotes its stack, and a cache nobody refreshed names parts that are long gone.
+
 Without --json only the line is printed (empty when nothing differs). Exit is always 0: the
 SessionStart hook must never fail because of this check. Any error yields an empty line.
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -27,6 +31,11 @@ TASK_RE = re.compile(r"\bT-\d+\b")
 # (preprocess_state.CLOSED_TASK_STATUSES; a test keeps both equal). Kept here so the hook check stays
 # standalone; in_progress and unknown statuses count as open (DCO #10461).
 CLOSED_TASK_STATUSES = frozenset({"done", "closed", "cancelled", "deferred"})
+
+
+CONTEXT_DATE_RE = re.compile(r"^\*{1,2}Last (?:updated|refreshed):?\*{0,2}:?\s*(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+# Measured 2026-12-22 over ~70 real stores: 30 days would warn in half of them, 90 names the clearly outdated ones.
+CONTEXT_MAX_DAYS = 90
 
 
 def _summary_date(mem: str) -> str | None:
@@ -94,6 +103,37 @@ def check(mem: str, project_root: str) -> dict:
     return result
 
 
+def _context_date(path: str) -> datetime.date:
+    """The `*Last updated: ...*` line of the first ten, else the file's mtime."""
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        for _, line in zip(range(10), fh):
+            m = CONTEXT_DATE_RE.match(line.strip())
+            if m:
+                return datetime.date.fromisoformat(m.group(1))
+    return datetime.date.fromtimestamp(os.path.getmtime(path))
+
+
+def context_line(mem: str, project_root: str) -> str:
+    """Warning when project-context.md is more than CONTEXT_MAX_DAYS older than the last commit, else ""."""
+    try:
+        git = shutil.which("git")
+        path = os.path.join(mem, "context", "project-context.md")
+        if not git or not os.path.isfile(path) or not os.path.exists(os.path.join(project_root, ".git")):
+            return ""
+        cp = subprocess.run([git, "-C", project_root, "log", "-1", "--format=%cs", "--", ".", ":(exclude).agent-memory"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+        if cp.returncode != 0 or not cp.stdout.strip():
+            return ""
+        written, last = _context_date(path), datetime.date.fromisoformat(cp.stdout.strip())
+        days = (last - written).days
+        if days <= CONTEXT_MAX_DAYS:
+            return ""
+        return (f"KONTEXT VERALTET: project-context.md ist vom {written}, der letzte Commit vom {last} ({days} Tage); "
+                f"Stack und Status nicht übernehmen, mit /agentic-os:context-keeper erneuern")
+    except Exception:
+        return ""
+
+
 def main(argv: list[str]) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -103,8 +143,10 @@ def main(argv: list[str]) -> int:
         result = check(args[0], args[1])
         if "--json" in argv:
             print(json.dumps(result, ensure_ascii=False))
-        elif result["line"]:
-            print(result["line"])
+        else:
+            for line in (result["line"], context_line(args[0], args[1])):
+                if line:
+                    print(line)
     except Exception:
         pass
     return 0

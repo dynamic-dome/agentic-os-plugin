@@ -64,6 +64,59 @@ else
     fail "empty AGENTIC_OS_TEST_HOME should still lock, got exit $RC"
 fi
 
+echo "== group list and job pool in run-all.sh (6.2.3) =="
+
+# Every test file is started exactly once: a wrong script name behind a label would otherwise report green
+# groups for tests that never ran.
+LISTED="$(sed -n 's/^group [a-z]* "\([^"]*\)".*/\1/p' "$DIR/tests/run-all.sh" | sort)"
+ON_DISK="$( (cd "$DIR/tests" && ls test-*.py test-*.sh validate-*.sh; echo eval/run-eval.sh) | sort)"
+if [ "$LISTED" = "$ON_DISK" ]; then
+    pass "run-all.sh lists every test script exactly once ($(echo "$LISTED" | wc -l | tr -d ' '))"
+else
+    fail "run-all.sh list differs from tests/: $(diff <(echo "$LISTED") <(echo "$ON_DISK") | head -5 | tr '\n' ' ')"
+fi
+if grep -qE '^group (py "[^"]*\.sh"|sh "[^"]*\.py")' "$DIR/tests/run-all.sh"; then
+    fail "a group names the wrong interpreter for its script"
+else
+    pass "every group uses the interpreter of its script"
+fi
+
+# The pool itself, on a copy of run-all.sh with four small groups in a throwaway folder.
+POOL="$TMP/pool"
+mkdir -p "$POOL/tests" "$TMP/poolhome"
+for n in 1 2 3; do printf 'echo "home=$HOME"\nsleep 1\nexit 0\n' > "$POOL/tests/ok$n.sh"; done
+printf 'echo "reason of the failure"\nexit 7\n' > "$POOL/tests/bad.sh"
+printf 'kill -9 $PPID\nsleep 1\n' > "$POOL/tests/killed.sh"
+pool() {  # pool <jobs> <group lines>: output in $OUT, exit in $RC
+    awk -v g="$2" '/^group /{ if (!d) { print g; d=1 } next } { print }' "$DIR/tests/run-all.sh" > "$POOL/tests/run-all.sh"
+    OUT="$(AGENTIC_OS_TEST_JOBS="$1" AGENTIC_OS_TEST_HOME=1 HOME="$TMP/poolhome" USERPROFILE="$TMP/poolhome" \
+        timeout 60 bash "$POOL/tests/run-all.sh" 2>&1)"
+    RC=$?
+}
+OK3='group sh "ok1.sh" "One"\ngroup sh "ok2.sh" "Two"\ngroup sh "ok3.sh" "Three"'
+pool 3 "$OK3"
+if [ "$RC" -eq 0 ] && [ "$(echo "$OUT" | grep '^>>> Running' | tr -d '\n')" = ">>> Running One...>>> Running Two...>>> Running Three..." ]; then
+    pass "parallel groups: exit 0, output in list order"
+else
+    fail "parallel groups: exit $RC, $(echo "$OUT" | tail -5)"
+fi
+[ "$(echo "$OUT" | grep '^home=' | sort -u | wc -l | tr -d ' ')" = 3 ] \
+    && pass "every group has its own home" || fail "groups share a home: $(echo "$OUT" | grep '^home=')"
+pool 2 "$OK3"'\ngroup sh "bad.sh" "Bad"'
+if [ "$RC" -eq 1 ] && echo "$OUT" | grep -q "^>>> Bad: FAILURES DETECTED (exit 7)" \
+    && echo "$OUT" | grep -q "reason of the failure" && echo "$OUT" | grep -q "1 TEST SUITE(S) FAILED"; then
+    pass "one failing group: exit 1, named, with its output"
+else
+    fail "failing group not reported: exit $RC, $(echo "$OUT" | tail -5)"
+fi
+pool 2 'group sh "killed.sh" "Killed"\ngroup sh "ok1.sh" "One"'
+if [ "$RC" -eq 1 ] && echo "$OUT" | grep -q "^>>> Killed: FAILURES DETECTED (exit none)" \
+    && echo "$OUT" | grep -q "^>>> One: ALL PASSED"; then
+    pass "a killed group counts as failed, the run goes on"
+else
+    fail "killed group not reported: exit $RC, $(echo "$OUT" | tail -5)"
+fi
+
 echo "== tests/run-isolated.py =="
 
 # Probe scripts: print what a test would see.

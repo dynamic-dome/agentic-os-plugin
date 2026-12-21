@@ -9,6 +9,7 @@ Exit codes: 0 = all pass, 1 = failures found.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "reentry_check.py")
@@ -189,6 +191,35 @@ def main():
         data = {}
     check(data.get("commits_since") == 1 and set(data) == {"summary_date", "commits_since", "open_tasks_in_commits", "line"},
           "CLI --json gives the four keys")
+
+    print("Case 8: outdated project-context.md (6.2.3)")
+    today = datetime.date.today()
+
+    def context(head, days_old=None):
+        proj, mem = project(summary_head="*Date: 2099-01-01 10:00*", commits=("feat: a",))
+        path = os.path.join(mem, "context", "project-context.md")
+        put(path, f"# Project Context\n\n{head}\n\n- **Language:** Bash\n")
+        if days_old is not None:
+            old = time.time() - days_old * 86400
+            os.utime(path, (old, old))
+        return mem, proj
+
+    def stamp(days):
+        return f"*Last updated: {today - datetime.timedelta(days=days)} (note)*"
+
+    mem, proj = context(stamp(200))
+    line = rc.context_line(mem, proj)
+    check(line.startswith(f"KONTEXT VERALTET: project-context.md ist vom {today - datetime.timedelta(days=200)}")
+          and "(200 Tage)" in line, f"200 days behind the last commit: warned (got {line!r})")
+    cp = run_cli(mem, proj)
+    check(cp.stdout.strip() == line, f"CLI prints the warning without a Stand-Abgleich line (got {cp.stdout!r})")
+    check(rc.context_line(*context(stamp(rc.CONTEXT_MAX_DAYS))) == "", "exactly at the limit: silent")
+    check(rc.context_line(*context(stamp(rc.CONTEXT_MAX_DAYS + 1))) != "", "one day over the limit: warned")
+    check(rc.context_line(*context("no date", days_old=200)) != "", "no date line: the file's mtime counts")
+    check(rc.context_line(*context("no date")) == "", "no date line, fresh file: silent")
+    check(rc.context_line(os.path.join(proj, "missing"), proj) == "", "no context file: silent")
+    _remove(os.path.join(proj, ".git"))
+    check(rc.context_line(mem, proj) == "", "no git repo: silent")
 
     print(f"\n{PASSED}/{TESTS} passed, {ERRORS} failed")
     return 1 if ERRORS else 0

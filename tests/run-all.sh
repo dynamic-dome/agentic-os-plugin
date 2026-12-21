@@ -2,13 +2,14 @@
 # Runs all plugin validation tests.
 # Exit codes: 0 = all pass, 1 = any failures, 2 = refused (real home, see the lock below)
 #
+# Groups run in parallel (6.2.3), each in its own home below the redirected one, output in the order of the
+# list. AGENTIC_OS_TEST_JOBS sets the number (run-isolated.py --jobs N; 1 = one after another).
+#
 # Run it isolated: python tests/run-isolated.py (redirected HOME, before/after check of the stores).
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-TOTAL_ERRORS=0
-
 # Lock against a run in the real home (5.13.0): a test run that inherits a home holding Claude Code
 # session data can touch the real stores. tests/run-isolated.py redirects HOME and sets
 # AGENTIC_OS_TEST_HOME=1; without that variable this script refuses. `--check-home` checks only the lock
@@ -21,540 +22,182 @@ if [ -z "${AGENTIC_OS_TEST_HOME:-}" ] && [ -d "${HOME:-}/.claude/projects" ]; th
 fi
 [ "${1:-}" = "--check-home" ] && exit 0
 
+# --- job pool -----------------------------------------------------------------------------------
+# Default: half the cores, at most 6, so a run never takes the whole machine. Without AGENTIC_OS_TEST_HOME
+# (a home without session data, e.g. CI) the groups share that home and therefore run one after another.
+JOBS="${AGENTIC_OS_TEST_JOBS:-}"
+if [ -z "$JOBS" ]; then
+    CORES="$( (nproc || getconf _NPROCESSORS_ONLN) 2>/dev/null | head -1)"
+    JOBS=$(( ${CORES:-2} / 2 ))
+    [ "$JOBS" -gt 6 ] && JOBS=6
+    [ "$JOBS" -lt 1 ] && JOBS=1
+fi
+case "$JOBS" in *[!0-9]*|0) echo "AGENTIC_OS_TEST_JOBS must be a positive number: $JOBS" >&2; exit 2 ;; esac
+[ -z "${AGENTIC_OS_TEST_HOME:-}" ] && JOBS=1
+
+PY_BIN=""
+command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
+[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
+
+OUT_DIR="$(mktemp -d)" || exit 2
+trap 'rm -rf "$OUT_DIR"' EXIT
+TOTAL=0     # groups started
+PRINTED=0   # groups printed
+TOTAL_ERRORS=0
+LABELS=()
+
+native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
+
+# run_group <nr> <sh|py> <script>: runs in a background subshell; <nr>.rc appears only after the test ended.
+run_group() {
+    local nr="$1" kind="$2" script="$SCRIPT_DIR/$3" t0=$SECONDS rc home
+    if [ -n "${AGENTIC_OS_TEST_HOME:-}" ]; then
+        home="$HOME/g$nr"
+        mkdir -p "$home/snapshots" || return 1
+        export HOME="$home" USERPROFILE
+        USERPROFILE="$(native "$home")"
+        [ -n "${AGENTIC_OS_SNAPSHOT_DIR:-}" ] && AGENTIC_OS_SNAPSHOT_DIR="$(native "$home/snapshots")"
+        [ -n "${AGENTIC_OS_IDENTITY_STORE:-}" ] && AGENTIC_OS_IDENTITY_STORE="$(native "$home/identity-store")"
+    fi
+    if [ "$kind" = sh ]; then
+        bash "$script"; rc=$?
+    elif [ -n "$PY_BIN" ]; then
+        "$PY_BIN" "$script"; rc=$?
+    else
+        rc=skip
+    fi
+    echo "$((SECONDS - t0))" > "$OUT_DIR/$nr.sec"
+    echo "$rc" > "$OUT_DIR/$nr.rc"
+}
+
+# print_group <nr>: a group without a result file (killed, home not creatable) counts as failed.
+print_group() {
+    local nr="$1" label="${LABELS[$1]}" rc sec
+    rc="$(cat "$OUT_DIR/$nr.rc" 2>/dev/null)"
+    sec="$(cat "$OUT_DIR/$nr.sec" 2>/dev/null)"
+    printf '>>> Running %s...\n' "$label"   # no echo: the release export counts the group lines, not this one
+    cat "$OUT_DIR/$nr.out" 2>/dev/null
+    case "$rc" in
+        0) echo ">>> $label: ALL PASSED (${sec}s)" ;;
+        skip) echo ">>> $label: SKIPPED (no python found)" ;;
+        *) echo ">>> $label: FAILURES DETECTED (exit ${rc:-none})"; TOTAL_ERRORS=$((TOTAL_ERRORS + 1)) ;;
+    esac
+    echo ""
+}
+
+print_finished() {
+    while [ "$PRINTED" -lt "$TOTAL" ] && [ -s "$OUT_DIR/$PRINTED.rc" ]; do
+        print_group "$PRINTED"
+        PRINTED=$((PRINTED + 1))
+    done
+}
+
+# group <sh|py> <script> <label>: starts the group as soon as a slot is free.
+group() {
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
+        print_finished
+        sleep 0.2
+    done
+    LABELS[$TOTAL]="$3"
+    run_group "$TOTAL" "$1" "$2" > "$OUT_DIR/$TOTAL.out" 2>&1 < /dev/null &
+    TOTAL=$((TOTAL + 1))
+}
+
 echo "========================================"
-echo "  Agentic-OS Plugin Test Suite"
+echo "  Agentic-OS Plugin Test Suite ($JOBS parallel)"
 echo "========================================"
 echo ""
 
+# The four longest groups come first (measured 6.2.3), so none of them starts last and stretches the run.
+# Run wrap-up judge path tests (T-028b: pre, plan path, followup)
+group py "test-wrapup-judge.py" "Wrapup-judge tests"
+# Run session-start nested-store guard tests (memory hub, hygiene 2026-09)
+group sh "test-session-start-nested-guard.sh" "Session-start nested-store guard tests"
+# Run headless wrap-up core tests (T-028: harvest, handoff, wikinote, apply --headless)
+group py "test-wrapup-core.py" "Wrapup-core tests"
+# Run session-start briefing contract tests (4.21.0: additionalContext, counters, tasks SSoT)
+group sh "test-session-start-briefing.sh" "Session-start briefing tests"
 # Run plugin structure validation
-echo ">>> Running plugin structure validation..."
-if bash "$SCRIPT_DIR/validate-plugin.sh"; then
-    echo ">>> Plugin validation: ALL PASSED"
-else
-    echo ">>> Plugin validation: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "validate-plugin.sh" "Plugin validation"
 # Run skill validation
-echo ">>> Running skill validation..."
-if bash "$SCRIPT_DIR/validate-skills.sh"; then
-    echo ">>> Skill validation: ALL PASSED"
-else
-    echo ">>> Skill validation: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "validate-skills.sh" "Skill validation"
 # Run PostToolUse dirty-tracker tests (python; try python3 first, then python)
-echo ">>> Running PostToolUse dirty-tracker tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-posttooluse-dirty-tracker.py"; then
-    echo ">>> PostToolUse dirty-tracker tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> PostToolUse dirty-tracker tests: SKIPPED (no python found)"
-else
-    echo ">>> PostToolUse dirty-tracker tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-posttooluse-dirty-tracker.py" "PostToolUse dirty-tracker tests"
 # Run dirty-marker GC tests (python; try python3 first, then python)
-echo ">>> Running dirty-marker GC tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-gc-dirty-markers.py"; then
-    echo ">>> Dirty-marker GC tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Dirty-marker GC tests: SKIPPED (no python found)"
-else
-    echo ">>> Dirty-marker GC tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-gc-dirty-markers.py" "Dirty-marker GC tests"
 # Run harvest-state tests (Lebenszyklus Phase 2 Teil 2, D-024: harvest state in the dirty marker)
-echo ">>> Running harvest-state tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-harvest-state.py"; then
-    echo ">>> Harvest-state tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Harvest-state tests: SKIPPED (no python found)"
-else
-    echo ">>> Harvest-state tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-harvest-state.py" "Harvest-state tests"
 # Run native-memory audit tests (T-36: read-only store audit)
-echo ">>> Running native-memory audit tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-native-memory-audit.py"; then
-    echo ">>> Native-memory audit tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Native-memory audit tests: SKIPPED (no python found)"
-else
-    echo ">>> Native-memory audit tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-native-memory-audit.py" "Native-memory audit tests"
 # Run learnings schema-fields contract test (v4.4.0: derived_from + review_after)
-echo ">>> Running learnings schema-fields contract test..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-learnings-schema-fields.py"; then
-    echo ">>> Learnings schema-fields contract: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Learnings schema-fields contract: SKIPPED (no python found)"
-else
-    echo ">>> Learnings schema-fields contract: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-learnings-schema-fields.py" "Learnings schema-fields contract"
 # Python unit tests + quality-signal contract test removed in v4.0.0
 # (tools/ watermark pipeline and quality-gate skill deleted)
-
 # Run wrap-up long-term memory contract test
-echo ">>> Running wrap-up long-term memory contract test..."
-if bash "$SCRIPT_DIR/test-wrap-up-long-term-memory-contract.sh"; then
-    echo ">>> Wrap-up long-term memory contract: ALL PASSED"
-else
-    echo ">>> Wrap-up long-term memory contract: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "test-wrap-up-long-term-memory-contract.sh" "Wrap-up long-term memory contract"
 # Run obsidian-sync decision promotion contract test (v4.5.0)
-echo ">>> Running obsidian-sync decision promotion contract test..."
-if bash "$SCRIPT_DIR/test-obsidian-sync-decision-promotion.sh"; then
-    echo ">>> Obsidian-sync decision promotion contract: ALL PASSED"
-else
-    echo ">>> Obsidian-sync decision promotion contract: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "test-obsidian-sync-decision-promotion.sh" "Obsidian-sync decision promotion contract"
 # Run stage-0 preprocess-state tests (v4.7.0)
-echo ">>> Running preprocess-state tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-preprocess-state.py"; then
-    echo ">>> Preprocess-state tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Preprocess-state tests: SKIPPED (no python found)"
-else
-    echo ">>> Preprocess-state tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-preprocess-state.py" "Preprocess-state tests"
 # Run apply_wrapup batch-writer tests
-echo ">>> Running apply-wrapup batch-writer tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-apply-wrapup.py"; then
-    echo ">>> Apply-wrapup tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Apply-wrapup tests: SKIPPED (no python found)"
-else
-    echo ">>> Apply-wrapup tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-apply-wrapup.py" "Apply-wrapup tests"
 # Run identity-quality tests (P1/B2: quote duty for confirmed, user_md_supersede, plain duty)
-echo ">>> Running identity-quality (B2) tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-identity-b2.py"; then
-    echo ">>> Identity-quality tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Identity-quality tests: SKIPPED (no python found)"
-else
-    echo ">>> Identity-quality tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-identity-b2.py" "Identity-quality tests"
 # Run central-profile tests (P2 Release A: central path, guards, central lock, central mode, briefing)
-echo ">>> Running central-profile (P2) tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-identity-central.py"; then
-    echo ">>> Central-profile tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Central-profile tests: SKIPPED (no python found)"
-else
-    echo ">>> Central-profile tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
+group py "test-identity-central.py" "Central-profile tests"
 # Run release 5.11.0 tests (learning threshold, identity_expire, user_md_retire)
-echo ">>> Running release-5.11 tests..."
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-release-511.py"; then
-    echo ">>> Release-5.11 tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Release-5.11 tests: SKIPPED (no python found)"
-else
-    echo ">>> Release-5.11 tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
-# Run headless wrap-up core tests (T-028: harvest, handoff, wikinote, apply --headless)
-echo ">>> Running wrapup-core headless tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-wrapup-core.py"; then
-    echo ">>> Wrapup-core tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Wrapup-core tests: SKIPPED (no python found)"
-else
-    echo ">>> Wrapup-core tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
-# Run wrap-up judge path tests (T-028b: pre, plan path, followup)
-echo ">>> Running wrapup-judge tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-wrapup-judge.py"; then
-    echo ">>> Wrapup-judge tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Wrapup-judge tests: SKIPPED (no python found)"
-else
-    echo ">>> Wrapup-judge tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-release-511.py" "Release-5.11 tests"
 # Run write-basis tests (5.3.0: store lock, row validation, dedup in code, snapshot; the restore path is gone since 6.0.0)
-echo ">>> Running write-basis tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-write-basis.py"; then
-    echo ">>> Write-basis tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Write-basis tests: SKIPPED (no python found)"
-else
-    echo ">>> Write-basis tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-write-basis.py" "Write-basis tests"
 # Run condensation tests (5.4.0: principle pointers, MEMORY.md block first, lifecycle propose)
-echo ">>> Running principles tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-principles.py"; then
-    echo ">>> Principles tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Principles tests: SKIPPED (no python found)"
-else
-    echo ">>> Principles tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-principles.py" "Principles tests"
 # Run Pflegelauf write-path tests (6.0.0: learning_updates section, working/pflegelauf.json stamp)
-echo ">>> Running learning_updates tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-learning-updates.py"; then
-    echo ">>> learning_updates tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> learning_updates tests: SKIPPED (no python found)"
-else
-    echo ">>> learning_updates tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-learning-updates.py" "learning_updates tests"
 # Run correction-path tests (5.8.0, DCO #9393)
-echo ">>> Running Corrections tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-corrections.py"; then
-    echo ">>> Corrections tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Corrections tests: SKIPPED (no python found)"
-else
-    echo ">>> Corrections tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-corrections.py" "Corrections tests"
 # Run rule-class release tests (5.8.0, DCO #9869, F4)
-echo ">>> Running Rule-release tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-rule-release.py"; then
-    echo ">>> Rule-release tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Rule-release tests: SKIPPED (no python found)"
-else
-    echo ">>> Rule-release tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-rule-release.py" "Rule-release tests"
 # Run isolated-home helper tests (P0: test subprocesses never see the real home)
-echo ">>> Running isolated-home helper tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-isolated-home.py"; then
-    echo ">>> Isolated-home helper tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Isolated-home helper tests: SKIPPED (no python found)"
-else
-    echo ">>> Isolated-home helper tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-isolated-home.py" "Isolated-home helper tests"
 # Run measured session-cost tests (4.17.0: measurement replaces estimates)
-echo ">>> Running measure-session-cost tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-measure-session-cost.py"; then
-    echo ">>> Measure-session-cost tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Measure-session-cost tests: SKIPPED (no python found)"
-else
-    echo ">>> Measure-session-cost tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-measure-session-cost.py" "Measure-session-cost tests"
 # Run handoff write-guard tests (T-19)
-echo ">>> Running handoff write-guard tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-handoff-write-guard.py"; then
-    echo ">>> Handoff write-guard tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Handoff write-guard tests: SKIPPED (no python found)"
-else
-    echo ">>> Handoff write-guard tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-handoff-write-guard.py" "Handoff write-guard tests"
 # Run bridge projection tests (T-14)
-echo ">>> Running bridge projection tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-bridge-projection.py"; then
-    echo ">>> Bridge projection tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Bridge projection tests: SKIPPED (no python found)"
-else
-    echo ">>> Bridge projection tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-bridge-projection.py" "Bridge projection tests"
 # Run model-routing SSoT tests (v4.7.0)
-echo ">>> Running model-routing SSoT tests..."
-if bash "$SCRIPT_DIR/test-model-routing.sh"; then
-    echo ">>> Model-routing SSoT tests: ALL PASSED"
-else
-    echo ">>> Model-routing SSoT tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "test-model-routing.sh" "Model-routing SSoT tests"
 # Run codex-session-briefing tests (v4.9.0: T-24 Codex-Session-Lifecycle)
-echo ">>> Running codex-session-briefing tests..."
-if bash "$SCRIPT_DIR/test-codex-session-briefing.sh"; then
-    echo ">>> Codex-session-briefing tests: ALL PASSED"
-else
-    echo ">>> Codex-session-briefing tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "test-codex-session-briefing.sh" "Codex-session-briefing tests"
 # Run codex-memory ingest tests (memory hub E1)
-echo ">>> Running codex-memory ingest tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-ingest-codex-memory.py"; then
-    echo ">>> Codex-memory ingest tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Codex-memory ingest tests: SKIPPED (no python found)"
-else
-    echo ">>> Codex-memory ingest tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-ingest-codex-memory.py" "Codex-memory ingest tests"
 # Run memory index projection tests (memory hub E2)
-echo ">>> Running memory index projection tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-memory-index-projection.py"; then
-    echo ">>> Memory index projection tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Memory index projection tests: SKIPPED (no python found)"
-else
-    echo ">>> Memory index projection tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-memory-index-projection.py" "Memory index projection tests"
 # Run review sweep tests (memory hub decay report, Phase 4)
-echo ">>> Running review sweep tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-review-sweep.py"; then
-    echo ">>> Review sweep tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Review sweep tests: SKIPPED (no python found)"
-else
-    echo ">>> Review sweep tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-review-sweep.py" "Review sweep tests"
 # Run reentry check tests (Stand-Abgleich briefing vs git, T-088)
-echo ">>> Running reentry check tests..."
-PY_BIN=""
-command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
-[ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
-if [ -n "$PY_BIN" ] && "$PY_BIN" "$SCRIPT_DIR/test-reentry-check.py"; then
-    echo ">>> Reentry check tests: ALL PASSED"
-elif [ -z "$PY_BIN" ]; then
-    echo ">>> Reentry check tests: SKIPPED (no python found)"
-else
-    echo ">>> Reentry check tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
-# Run session-start nested-store guard tests (memory hub, hygiene 2026-09)
-echo ">>> Running session-start nested-store guard tests..."
-if bash "$SCRIPT_DIR/test-session-start-nested-guard.sh"; then
-    echo ">>> Session-start nested-store guard tests: ALL PASSED"
-else
-    echo ">>> Session-start nested-store guard tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
-# Run session-start briefing contract tests (4.21.0: additionalContext, counters, tasks SSoT)
-echo ">>> Running session-start briefing tests..."
-if bash "$SCRIPT_DIR/test-session-start-briefing.sh"; then
-    echo ">>> Session-start briefing tests: ALL PASSED"
-else
-    echo ">>> Session-start briefing tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group py "test-reentry-check.py" "Reentry check tests"
 # Run session-start identity tests (P2: User line from the profile projection, central before project)
-echo ">>> Running session-start identity tests..."
-if bash "$SCRIPT_DIR/test-session-start-identity.sh"; then
-    echo ">>> Session-start identity tests: ALL PASSED"
-else
-    echo ">>> Session-start identity tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "test-session-start-identity.sh" "Session-start identity tests"
 # Run memory-thresholds tests (5.2.1: thresholds only report, D-021)
-echo ">>> Running memory-thresholds tests..."
-if bash "$SCRIPT_DIR/test-memory-thresholds.sh"; then
-    echo ">>> Memory-thresholds tests: ALL PASSED"
-else
-    echo ">>> Memory-thresholds tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "test-memory-thresholds.sh" "Memory-thresholds tests"
 # Run skill-redesign eval harness (T-35: Schicht 1 signals + gate-linkage)
-echo ">>> Running skill-redesign eval harness..."
-if bash "$SCRIPT_DIR/eval/run-eval.sh"; then
-    echo ">>> Skill-redesign eval harness: ALL PASSED"
-else
-    echo ">>> Skill-redesign eval harness: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
-
-echo ""
-
+group sh "eval/run-eval.sh" "Skill-redesign eval harness"
 # Run real-home lock and isolated-runner tests (5.13.0)
-echo ">>> Running run-isolated tests..."
-if bash "$SCRIPT_DIR/test-run-isolated.sh"; then
-    echo ">>> Run-isolated tests: ALL PASSED"
-else
-    echo ">>> Run-isolated tests: FAILURES DETECTED"
-    ((TOTAL_ERRORS++))
-fi
+group sh "test-run-isolated.sh" "Run-isolated tests"
+# Run codex-hook-trust tests (6.2.3: default events from hooks.json, a missing hook is an error)
+group py "test-codex-hook-trust.py" "Codex-hook-trust tests"
 
-echo ""
+while [ -n "$(jobs -rp)" ]; do
+    print_finished
+    sleep 0.2
+done
+wait
+while [ "$PRINTED" -lt "$TOTAL" ]; do
+    print_group "$PRINTED"
+    PRINTED=$((PRINTED + 1))
+done
+
 echo "========================================"
 if [ "$TOTAL_ERRORS" -eq 0 ]; then
     echo "  ALL TEST SUITES PASSED"

@@ -29,7 +29,7 @@ session-bootstrap (read-only, auf Abruf)  →  WORK PHASE  →  wrap-up (Judge u
 
 ### SessionStart-Hook
 - **Datei(en):** `scripts/session-start.sh`, `hooks/hooks.json`
-- **Aufgabe:** Phase 0 sourct die SSoT; Phase 1 = Auto-Init bei fehlendem Store (nur in Git-Repos oder mit `auto_init_non_git`; Erfolg erst nach Schreibprüfung gegen die SSoT, sonst WARNING); Phase 2 = Backfill (heilt partielle Stores) + Kontext-Injection. Die Schwellen- und Pflegelauf-Zeilen werden im Briefing gemeldet.
+- **Aufgabe:** Phase 0 sourct die SSoT; Phase 1 = Auto-Init bei fehlendem Store (nur in Git-Repos oder mit `auto_init_non_git`; Erfolg erst nach Schreibprüfung gegen die SSoT, sonst WARNING); Phase 2 = Backfill (heilt partielle Stores) + Kontext-Injection. Die Schwellen- und Pflegelauf-Zeilen werden im Briefing gemeldet, seit 6.2.3 auch ein veralteter `project-context.md` (`reentry_check.py`: mehr als 90 Tage älter als der letzte Commit).
 - **Abhaengigkeiten:** `mem-schema.sh`, `memory-thresholds.sh`, `reentry_check.py`. Schreibt `project-context.md` selbst (Inline-Stack-Detection — bewusst ausserhalb der SSoT).
 
 ### Skills (4, geschichtet) + Commands (4)

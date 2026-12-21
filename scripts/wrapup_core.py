@@ -230,11 +230,11 @@ def _paths_of(iterations):
     return files
 
 
-def _handoff_block(project, now, iterations, tasks, repo, n_open, top):
+def _handoff_block(project, now, iterations, tasks, repo, n_open, top, agent):
     done = [_cut(f"- {it.get('type', 'feature')}: {it.get('title', '')}", 180)
             for it in iterations[:8]] or ["- (nichts geerntet)"]
     files = _paths_of(iterations)
-    lines = ["# Letzte Session", "", f"*Datum: {now}*", "*Agent: Claude Code (headless)*", f"*Projekt: {project}*", "",
+    lines = ["# Letzte Session", "", f"*Datum: {now}*", f"*Agent: {agent} (headless)*", f"*Projekt: {project}*", "",
              "## Was wurde gemacht", *done, "",
              "## Aktueller Stand",
              f"- Automatisch konsolidiert (Nachtlauf, ohne Judge): {len(iterations)} Iterationen aus git/dirty; "
@@ -251,12 +251,12 @@ def _handoff_block(project, now, iterations, tasks, repo, n_open, top):
     return "\n".join(lines) + "\n"
 
 
-def _judged_block(project, now, summary, iterations, tasks, cross, repo, top):
+def _judged_block(project, now, summary, iterations, tasks, cross, repo, top, agent):
     """Template of references/handoff-template.md, filled from the judge's lines."""
     checks = summary.get("checks") if isinstance(summary.get("checks"), dict) else {}
     state = summary.get("current_state") or summary.get("active_task") or "siehe Was wurde gemacht"
     files = _paths_of(iterations)
-    lines = ["# Letzte Session", "", f"*Datum: {now}*", "*Agent: Claude Code*", f"*Projekt: {project}*", "",
+    lines = ["# Letzte Session", "", f"*Datum: {now}*", f"*Agent: {agent}*", f"*Projekt: {project}*", "",
              "## Was wurde gemacht", *[_cut(f"- {x}", 180) for x in summary["what_was_done"][:8]], "",
              "## Aktueller Stand", _cut(f"- {state}", 200), "",
              "## Repo-Status", f"- Branch: {repo['branch']}", f"- Uncommitted changes: {repo['uncommitted']}",
@@ -342,8 +342,11 @@ def cmd_apply_headless(args):
     top = _cut(tasks[0]["title"], 100) if tasks else "keine"
     aliases = cfg.get("project_aliases") if isinstance(cfg.get("project_aliases"), list) else []
     names = [project, os.path.basename(project_root), *[str(a) for a in aliases]]
+    agents = [d.get("agent") for _, d in dirty]
+    agent = aw.agent_label(agents)
     plan = {"date": date, "session_id": session_id, "iterations": iterations, "consolidate": True,
             "session_summary": {
+                "source_agents": agents,
                 "what_was_done": [f"{it.get('type', 'feature')}: {it.get('title', '')}" for it in iterations]
                 or ["(keine Commits oder Änderungen geerntet)"],
                 "open_items": [_cut(t["title"]) for t in tasks[:5]],
@@ -395,8 +398,8 @@ def cmd_apply_headless(args):
     reports = {}
 
     repo = _repo_status(project_root)
-    block = _handoff_block(project, now, iterations, tasks, repo, len(tasks), top)
-    section = (f"## {project}\n*Updated: {now} by Claude Code (headless)*\n"
+    block = _handoff_block(project, now, iterations, tasks, repo, len(tasks), top, agent)
+    section = (f"## {project}\n*Updated: {now} by {agent} (headless)*\n"
                f"- State: automatisch konsolidiert, {len(iterations)} Iterationen\n- Next: {top}\n"
                f"- Repo: branch {repo['branch']}, uncommitted {repo['uncommitted']}, last {repo['last'][:40]}\n\n---\n")
     handoff = _publish(mem, args, block, section, names)
@@ -880,7 +883,11 @@ def cmd_apply_plan(args):
     plan_warnings = [str(x) for x in summary.get("warnings") or []]
     done, open_items, active = _fit_summary(summary["what_was_done"], titles[:5], plan_warnings)
     reports["summary_warnings_dropped"] = plan_warnings[len(active):]  # beyond the at most three the summary keeps, named in the report
-    session_summary = {"what_was_done": done, "open_items": open_items,
+    agents = [(_own_marker(mem, session_id) or {}).get("agent") or
+              ("codex" if "/.codex/" in os.path.abspath(__file__).replace(chr(92), "/").lower()
+               else "claude" if os.environ.get("CLAUDE_CODE_SESSION_ID") else None)]
+    agent = aw.agent_label(agents)
+    session_summary = {"source_agents": agents, "what_was_done": done, "open_items": open_items,
                        "next_steps": [f"Projekt-Next-Steps: .agent-memory/context/open-tasks.json "
                                       f"({len(tasks)} offen; Top: {top})"],
                        "statistics": {"iterations": len(iterations)},
@@ -901,9 +908,9 @@ def cmd_apply_plan(args):
     aliases = cfg.get("project_aliases") if isinstance(cfg.get("project_aliases"), list) else []
     names = [project, os.path.basename(project_root), *[str(a) for a in aliases]]
     cross = [_cut(t.get("title", "")) for t in tasks if t.get("cross_project")]
-    block = _judged_block(project, now, summary, iterations, tasks, cross, repo, top)
+    block = _judged_block(project, now, summary, iterations, tasks, cross, repo, top, agent)
     state = _cut(summary.get("current_state") or summary.get("active_task") or summary["what_was_done"][0], 120)
-    section = (f"## {project}\n*Updated: {now} by Claude Code*\n- State: {state}\n- Next: {top}\n"
+    section = (f"## {project}\n*Updated: {now} by {agent}*\n- State: {state}\n- Next: {top}\n"
                f"- Repo: branch {repo['branch']}, uncommitted {repo['uncommitted']}, last {repo['last'][:40]}\n\n---\n")
     handoff = _publish(mem, args, block, section, names)
 

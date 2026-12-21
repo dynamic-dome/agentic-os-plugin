@@ -3,6 +3,7 @@
 
     python tests/run-isolated.py                          # the whole suite (tests/run-all.sh)
     python tests/run-isolated.py tests/test-x.py [...]    # only these scripts (.py or .sh)
+    python tests/run-isolated.py --jobs 1                 # groups one after another (default: parallel)
     python tests/run-isolated.py --guard PATH ...         # watch an extra path (repeatable)
 
 Why: a test run that inherits the real home can read and write the real stores. run-all.sh refuses to
@@ -134,7 +135,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("scripts", nargs="*", help="Testskripte (.py/.sh); ohne Angabe läuft tests/run-all.sh")
     ap.add_argument("--guard", action="append", default=[], metavar="PFAD", help="zusätzlich beobachteter Pfad")
     ap.add_argument("--bash", default=None, help="Pfad zu Git Bash (Standard: bash aus dem PATH)")
+    ap.add_argument("--jobs", type=int, default=None, metavar="N",
+                    help="Testgruppen gleichzeitig in run-all.sh (Standard: halbe Kernzahl, höchstens 6; 1 = nacheinander)")
     args = ap.parse_args(argv)
+    if args.jobs is not None and args.jobs < 1:
+        ap.error("--jobs braucht eine Zahl ab 1")
 
     try:
         cmds = commands(args.scripts, find_bash(args.bash))
@@ -149,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
         with isolated_env(PYTHONDONTWRITEBYTECODE="1", AGENTIC_OS_TEST_HOME="1") as (env, _home):
             strip_claude_vars(env)
             strip_encoding_vars(env)
+            if args.jobs:
+                env["AGENTIC_OS_TEST_JOBS"] = str(args.jobs)
             for cmd in cmds:
                 sys.stdout.flush()
                 try:

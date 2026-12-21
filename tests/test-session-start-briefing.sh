@@ -248,6 +248,17 @@ CTX6=$(hint_context "$R")
 printf '%s' "$CTX6" | sed -n '/^---$/,/^---$/p' | grep -qxF "Stand-Abgleich: 1 Commits seit der letzten Zusammenfassung (2026-01-01 10:00); offen, aber in Commits genannt: T-009" \
   && pass "reentry: compact block has an OWN line naming commits since the summary and open tasks they mention" \
   || fail "reentry: Stand-Abgleich line missing: $(printf '%s' "$CTX6" | head -8)"
+# 6.2.3: an outdated project-context.md gets its own line in the compact block, next to the Stand-Abgleich.
+printf '%s' "$CTX6" | grep -q "KONTEXT VERALTET" && fail "context: fresh project-context.md is called outdated" \
+  || pass "context: no warning for a fresh project-context.md"
+printf '# Project Context\n\n*Last updated: 2020-01-01*\n\n- **Language:** Old\n' > "$R/.agent-memory/context/project-context.md"
+BLOCK6=$(hint_context "$R" | sed -n '/^---$/,/^---$/p')
+if printf '%s' "$BLOCK6" | grep -q "^KONTEXT VERALTET: project-context.md ist vom 2020-01-01" \
+  && printf '%s' "$BLOCK6" | grep -q "^Stand-Abgleich: "; then
+  pass "context: outdated project-context.md is warned about on its own line"
+else
+  fail "context: warning missing: $BLOCK6"
+fi
 echo "$CTX" | grep -q "Stand-Abgleich" && fail "reentry: line shown without a git repo" || pass "reentry: no line without a git repo"
 
 # 6.0.0: threshold lines live in the start briefing only; each output line of memory-thresholds.sh is its own line.

@@ -4,6 +4,22 @@ Neueste Eintraege oben. Format: `## [YYYY-MM-DD] Kurztitel`
 
 ---
 
+## [2026-12-22] Release v6.2.3 — Briefing warnt vor veraltetem Projektkontext, Testsuite parallel
+
+- **Start-Briefing meldet einen veralteten `project-context.md`** (`reentry_check.py`, Zeile `KONTEXT VERALTET: …`), wenn die Datei mehr als 90 Tage älter ist als der letzte Commit. Es zählt die Zeile `Last updated`, sonst das Änderungsdatum. Bisher gab das Briefing den Stack daraus ungeprüft weiter und nannte dabei Skripte, die es nicht mehr gab. Der Schlüsselsatz von `reentry_check.py --json` bleibt gleich.
+- **`tests/run-all.sh` lässt die Testgruppen parallel laufen**, jede in einem eigenen Home unter dem umgeleiteten. Standard ist die halbe Kernzahl, höchstens 6; `run-isolated.py --jobs N` ändert das, `--jobs 1` läuft nacheinander. Die Ausgabe bleibt in Listenreihenfolge, jede Gruppe nennt ihre Dauer. Eine abgebrochene Gruppe ohne Ergebnis zählt als Fehler.
+- **`codex-hook-trust.py` liest die Events aus `hooks/hooks.json`** statt aus einer festen Liste, in der `preCompact` seit 6.1.0 fehlte. Kennt Codex einen dieser Hooks nicht, endet das Skript mit Fehler statt mit „Nichts zu tun“.
+- Tests: neu `tests/test-codex-hook-trust.py`; `tests/test-run-isolated.sh` prüft, dass `run-all.sh` jedes Testskript genau einmal startet, und den Gruppenlauf selbst; neue Fälle in `test-reentry-check.py` und `test-session-start-briefing.sh`.
+- Versionierung: PATCH, Fixes ohne neue Fähigkeit.
+
+## [2026-12-21] Release v6.2.2 — Übergaben nennen den richtigen Agenten
+
+- **Sitzungszusammenfassung, zentrale Übergabe und Status-Board nennen den Agenten aus dem Arbeitsmarker** (`agent_label` in `apply_wrapup.py`): Claude Code, Codex, beide oder „Unbekannt“. Bisher stand dort immer Claude Code, auch wenn Codex gearbeitet hatte.
+- **PreCompact bleibt ausdrücklich mechanisch.** `precompact-last.json` trägt dafür `mode: headless` und `evaluation: disabled`; der Skill wrap-up sagt jetzt, dass eine solche Sicherung keine inhaltliche Auswertung ersetzt.
+- Verworfen und nicht ausgeliefert: eine Auswertung im Hook mit einem kleinen lokalen Modell. In Proben sah sie nur einen kleinen Teil des Gesprächs, speicherte Aufträge als Entscheidungen und meldete trotzdem Erfolg.
+- Tests: `test_agent_label` und eine Prüfung, dass der Hook Learnings, Entscheidungen und Aufgaben unverändert lässt, beide in `tests/test-wrapup-core.py`.
+- Skill-Version wrap-up 5.6. Versionierung: PATCH, die Angabe des Agenten stimmt jetzt, neue Fähigkeiten kommen nicht dazu.
+
 ## [2026-12-14] Release v6.2.1 — MEMORY.md ohne Zeilen ohne id, Freigabegate gehärtet
 
 - **`memory_index_projection.py` liest nur noch Zeilen mit echter id** (nicht leerer String oder Zahl). Bisher machte `str(e.get("id"))` aus jeder Zeile ohne id den Schlüssel „None“: zwei solche Zeilen fielen in einen Platz der id-Zuordnung, der Block druckte `[None]`, und eine zentrale Vorliebe ohne id erschien als `home:None` im Global-Abschnitt. Solche Zeilen bleiben unberührt in `learnings.json`, nur der Block zeigt sie nicht.
