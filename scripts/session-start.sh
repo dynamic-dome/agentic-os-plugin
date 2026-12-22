@@ -482,7 +482,8 @@ BRIEF_LINE=""
 # name - the summary may be older than the repo. Read-only, exit always 0, empty when nothing differs.
 # Own line in the compact block; called here because $PY is only known after the next-steps block.
 # 6.2.3: a second line warns about an outdated project-context.md (its stack is quoted above).
-if [ -n "$PY" ] && [ -f "$SELF_DIR/reentry_check.py" ] && [ -d "$MEMORY_DIR" ]; then
+# It may take 5 s, the whole hook has 15: when slow git calls above already used 8, the briefing matters more.
+if [ "$SECONDS" -lt 8 ] && [ -n "$PY" ] && [ -f "$SELF_DIR/reentry_check.py" ] && [ -d "$MEMORY_DIR" ]; then
   while IFS= read -r REENTRY_LINE; do
     case "$REENTRY_LINE" in
       "Stand-Abgleich: "*|"KONTEXT VERALTET: "*) BRIEF_LINE="${BRIEF_LINE:+$BRIEF_LINE\n}$REENTRY_LINE" ;;

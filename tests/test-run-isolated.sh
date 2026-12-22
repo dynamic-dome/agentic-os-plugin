@@ -24,11 +24,12 @@ if [ -z "$PY_BIN" ]; then
 fi
 
 # run-all.sh --check-home with a given HOME; stdout+stderr in $OUT, exit code in $RC.
-# `timeout` keeps a missing lock from turning into a long run.
+# `timeout` keeps a missing lock from turning into a long run; where it is missing (macOS) the run is unlimited.
+limit() { if command -v timeout > /dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
 check_home() {
     local home="$1"; shift
-    OUT="$(env -u AGENTIC_OS_TEST_HOME "$@" HOME="$home" USERPROFILE="$home" \
-        timeout "${CHECK_HOME_TIMEOUT:-60}" bash "$DIR/tests/run-all.sh" --check-home 2>&1)"
+    OUT="$(limit "${CHECK_HOME_TIMEOUT:-60}" env -u AGENTIC_OS_TEST_HOME "$@" HOME="$home" USERPROFILE="$home" \
+        bash "$DIR/tests/run-all.sh" --check-home 2>&1)"
     RC=$?
 }
 
@@ -51,10 +52,10 @@ else
 fi
 
 check_home "$TMP/cleanhome"
-if [ "$RC" -eq 0 ]; then
-    pass "home without .claude/projects passes without the variable (exit 0)"
+if [ "$RC" -eq 2 ] && echo "$OUT" | grep -q "run-isolated.py"; then
+    pass "home without .claude/projects and no variable: exit 2 as well (it may hold real stores)"
 else
-    fail "home without .claude/projects should pass, got exit $RC: $(echo "$OUT" | head -3)"
+    fail "home without .claude/projects should be refused, got exit $RC: $(echo "$OUT" | head -3)"
 fi
 
 check_home "$TMP/fakehome" AGENTIC_OS_TEST_HOME=
@@ -62,6 +63,13 @@ if [ "$RC" -eq 2 ]; then
     pass "empty AGENTIC_OS_TEST_HOME does not count (exit 2)"
 else
     fail "empty AGENTIC_OS_TEST_HOME should still lock, got exit $RC"
+fi
+
+check_home "$TMP/fakehome" AGENTIC_OS_TEST_HOME=0
+if [ "$RC" -eq 2 ]; then
+    pass "AGENTIC_OS_TEST_HOME=0 does not count (exit 2)"
+else
+    fail "AGENTIC_OS_TEST_HOME=0 should still lock, got exit $RC"
 fi
 
 echo "== group list and job pool in run-all.sh (6.2.3) =="
@@ -89,8 +97,8 @@ printf 'echo "reason of the failure"\nexit 7\n' > "$POOL/tests/bad.sh"
 printf 'kill -9 $PPID\nsleep 1\n' > "$POOL/tests/killed.sh"
 pool() {  # pool <jobs> <group lines>: output in $OUT, exit in $RC
     awk -v g="$2" '/^group /{ if (!d) { print g; d=1 } next } { print }' "$DIR/tests/run-all.sh" > "$POOL/tests/run-all.sh"
-    OUT="$(AGENTIC_OS_TEST_JOBS="$1" AGENTIC_OS_TEST_HOME=1 HOME="$TMP/poolhome" USERPROFILE="$TMP/poolhome" \
-        timeout 60 bash "$POOL/tests/run-all.sh" 2>&1)"
+    OUT="$(limit 90 env AGENTIC_OS_TEST_JOBS="$1" AGENTIC_OS_TEST_HOME=1 HOME="$TMP/poolhome" \
+        USERPROFILE="$TMP/poolhome" POOL_DIR="$POOL" bash "$POOL/tests/run-all.sh" 2>&1)"
     RC=$?
 }
 OK3='group sh "ok1.sh" "One"\ngroup sh "ok2.sh" "Two"\ngroup sh "ok3.sh" "Three"'
@@ -115,6 +123,47 @@ if [ "$RC" -eq 1 ] && echo "$OUT" | grep -q "^>>> Killed: FAILURES DETECTED (exi
     pass "a killed group counts as failed, the run goes on"
 else
     fail "killed group not reported: exit $RC, $(echo "$OUT" | tail -5)"
+fi
+
+printf 'echo "vars=[${CLAUDE_ENV_FILE:-}][${CLAUDE_FOO:-}][${AGENTIC_OS_CENTRAL_HANDOFF:-}][${AGENTIC_OS_MEMORY_DIR:-}]"\n' > "$POOL/tests/vars.sh"
+export CLAUDE_ENV_FILE="$TMP/real-env" CLAUDE_FOO=x AGENTIC_OS_CENTRAL_HANDOFF="$TMP/real" AGENTIC_OS_MEMORY_DIR="$TMP/real"
+pool 1 'group sh "vars.sh" "Vars"'
+unset CLAUDE_ENV_FILE CLAUDE_FOO AGENTIC_OS_CENTRAL_HANDOFF AGENTIC_OS_MEMORY_DIR
+if [ "$RC" -eq 0 ] && echo "$OUT" | grep -qxF "vars=[][][][]"; then
+    pass "direct start: inherited session variables do not reach the groups"
+else
+    fail "session variables reach the groups: exit $RC, $(echo "$OUT" | grep vars=)"
+fi
+
+# Parallel for real, and never more than asked for. pair1 and pair2 each wait until the other one has started, so
+# they pass only side by side; every group notes how many are active. No timing comparison involved.
+cat > "$TMP/active.sh" <<'EOF'
+enter() { mkdir -p "$POOL_DIR/active/$1"; ls "$POOL_DIR/active" | wc -l >> "$POOL_DIR/seen"; }
+leave() { ls "$POOL_DIR/active" | wc -l >> "$POOL_DIR/seen"; rmdir "$POOL_DIR/active/$1"; }
+EOF
+for n in 1 2; do
+    cat > "$POOL/tests/pair$n.sh" <<EOF
+. "$TMP/active.sh"; enter p$n; : > "\$POOL_DIR/ready$n"
+i=0; while [ ! -e "\$POOL_DIR/ready$((3 - n))" ]; do i=\$((i + 1)); [ \$i -gt 100 ] && { leave p$n; exit 9; }; sleep 0.2; done
+sleep 1; leave p$n
+EOF
+done
+for n in 1 2 3; do printf '. "%s"; enter s%s; sleep 1; leave s%s\n' "$TMP/active.sh" "$n" "$n" > "$POOL/tests/solo$n.sh"; done
+most() { sort -n "$POOL/seen" | tail -1 | tr -d ' '; }
+SOLO='group sh "solo1.sh" "S1"\ngroup sh "solo2.sh" "S2"\ngroup sh "solo3.sh" "S3"'
+rm -f "$POOL/seen"
+pool 2 'group sh "pair1.sh" "P1"\ngroup sh "pair2.sh" "P2"\n'"$SOLO"
+if [ "$RC" -eq 0 ] && [ "$(most)" = 2 ]; then
+    pass "2 jobs: two groups run side by side, never three"
+else
+    fail "2 jobs: exit $RC, most active $(most), $(echo "$OUT" | tail -5)"
+fi
+rm -f "$POOL/seen"
+pool 1 "$SOLO"
+if [ "$RC" -eq 0 ] && [ "$(most)" = 1 ]; then
+    pass "1 job: one group after another"
+else
+    fail "1 job: exit $RC, most active $(most), $(echo "$OUT" | tail -5)"
 fi
 
 echo "== tests/run-isolated.py =="

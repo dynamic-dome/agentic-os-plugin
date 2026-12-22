@@ -37,6 +37,8 @@ for line in sys.stdin:
         for h in state["hooks"]:
             if h["key"] in value and not state.get("ignore_write"):
                 h["trustStatus"], h["enabled"] = "trusted", True
+        state["hooks"] = [dict(h, currentHash=state.get("swap", {}).get(h["eventName"], h["currentHash"]))
+                          for h in state["hooks"] if h["eventName"] not in state.get("drop", [])]
         with open(state_file, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
         result = {"status": "ok"}
@@ -58,13 +60,13 @@ def hook(event, status="modified", plugin=PLUGIN):
             "trustStatus": status, "currentHash": f"sha256:{event}"}
 
 
-def run(tmp, hooks, *args, **extra):
+def run(tmp, hooks, *args, script=SCRIPT, **extra):
     state = Path(tmp) / "state.json"
     state.write_text(json.dumps({"hooks": hooks, **extra}), encoding="utf-8")
     env = dict(ENV)
     path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
     env[path_key] = str(tmp) + os.pathsep + env.get(path_key, "")
-    p = subprocess.run([sys.executable, str(SCRIPT), "--cwd", str(tmp), *args], capture_output=True, text=True,
+    p = subprocess.run([sys.executable, str(script), "--cwd", str(tmp), *args], capture_output=True, text=True,
                        encoding="utf-8", env=env, timeout=60)
     return p, json.loads(state.read_text(encoding="utf-8")).get("written")
 
@@ -111,6 +113,29 @@ def main():
 
         p, written = run(tmp, [hook(e) for e in events], ignore_write=True)
         check(p.returncode == 1 and "nicht getrustet" in p.stderr, "write without effect: exit 1")
+
+        # 6.2.4: Codex swaps the plugin folder while the trust is written
+        p, written = run(tmp, [hook(e) for e in events], drop=["preCompact"])
+        check(p.returncode == 1 and "preCompact" in p.stderr and written, "hook gone after the write: exit 1, named")
+        p, written = run(tmp, [hook(e) for e in events], drop=events)
+        check(p.returncode == 1, "all hooks gone after the write: exit 1")
+        p, written = run(tmp, [hook(e) for e in events], swap={"preCompact": "sha256:new"})
+        check(p.returncode == 1 and "preCompact" in p.stderr, "hash changed after the write: exit 1, named")
+
+        for empty in ("", " , "):
+            p, written = run(tmp, [hook(e) for e in events], "--events", empty)
+            check(p.returncode == 2 and written is None, f"--events {empty!r}: exit 2, nothing written")
+
+        # The default really is read from the manifest: a copy of the script next to another hooks.json
+        copy = Path(tmp) / "plugin" / "scripts" / SCRIPT.name
+        copy.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT, copy)
+        (Path(tmp) / "plugin" / "hooks").mkdir()
+        (Path(tmp) / "plugin" / "hooks" / "hooks.json").write_text(
+            json.dumps({"hooks": {"SessionStart": [], "BrandNew": []}}), encoding="utf-8")
+        p, written = run(tmp, [hook(e) for e in events + ["brandNew"]], script=copy)
+        check(p.returncode == 0 and set(written or {}) == {f"{PLUGIN}:sessionStart", f"{PLUGIN}:brandNew"},
+              f"default follows hooks.json: a new event is trusted, a removed one is not ({written})")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("codex-hook-trust tests: " + ("ALL PASSED" if not failed else f"{failed} FAILED"))

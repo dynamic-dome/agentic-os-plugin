@@ -46,7 +46,11 @@ def main() -> int:
     ap.add_argument("--cwd", default=None, help="project dir for hooks/list (default: current dir)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    events = {e.strip() for e in (args.events or default_events()).split(",") if e.strip()}
+    # Only a missing --events means "all": an empty one (an unset variable in a deploy script) must not widen the trust.
+    events = {e.strip() for e in (default_events() if args.events is None else args.events).split(",") if e.strip()}
+    if not events:
+        print("FEHLER: --events ist leer", file=sys.stderr)
+        return 2
     import os
     cwd = args.cwd or os.getcwd()
 
@@ -101,14 +105,16 @@ def main() -> int:
         hooks = resp["result"]["data"][0]["hooks"]
         # A target event Codex does not list is no "all trusted": the hook would simply never run.
         missing = events - {h.get("eventName") for h in hooks if h.get("pluginId") == args.plugin_id}
-        if missing or not events:
-            print(f"FEHLER: Codex kennt keinen Hook von {args.plugin_id} für: {', '.join(sorted(missing)) or '(keine Events)'}",
+        if missing:
+            print(f"FEHLER: Codex kennt keinen Hook von {args.plugin_id} für: {', '.join(sorted(missing))}",
                   file=sys.stderr)
             return 1
         state_value = {}
+        expected = {}
         for h in hooks:
             if h.get("pluginId") != args.plugin_id or h.get("eventName") not in events:
                 continue
+            expected[h["key"]] = h["currentHash"]
             status = "OK" if h.get("trustStatus") == "trusted" and h.get("enabled") else "WIRD GETRUSTET"
             print(f"{h['eventName']:<14} {h.get('trustStatus'):<10} enabled={h.get('enabled')} -> {status}")
             if status != "OK":
@@ -132,13 +138,22 @@ def main() -> int:
 
         send({"method": "hooks/list", "id": 4, "params": {"cwds": [cwd]}})
         resp = wait(4)
-        bad = []
-        for h in resp["result"]["data"][0]["hooks"]:
-            if h.get("pluginId") == args.plugin_id and h.get("eventName") in events:
-                ok = h.get("trustStatus") == "trusted" and h.get("enabled")
-                print(f"VERIFY {h['eventName']:<14} trust={h.get('trustStatus')} enabled={h.get('enabled')}")
-                if not ok:
-                    bad.append(h["key"])
+        if not resp or "result" not in resp:
+            print(f"FEHLER: hooks/list nach dem Schreiben fehlgeschlagen: {resp}", file=sys.stderr)
+            return 1
+        now = {h["key"]: h for h in resp["result"]["data"][0]["hooks"]
+               if h.get("pluginId") == args.plugin_id and h.get("eventName") in events}
+        for h in now.values():
+            print(f"VERIFY {h['eventName']:<14} trust={h.get('trustStatus')} enabled={h.get('enabled')}")
+        # Codex installs a new plugin version some time after the upgrade command. If that happens between the two
+        # lists, the trust belongs to files that are gone: a hook may be missing or carry another hash.
+        swapped = sorted(k for k in expected.keys() | now.keys()
+                         if k not in now or now[k].get("currentHash") != expected.get(k))
+        if swapped:
+            print(f"FEHLER: Hooks fehlen oder haben sich während der Freigabe geändert, bitte erneut ausführen: {swapped}",
+                  file=sys.stderr)
+            return 1
+        bad = sorted(k for k, h in now.items() if h.get("trustStatus") != "trusted" or not h.get("enabled"))
         if bad:
             print(f"FEHLER: nicht getrustet nach Write: {bad}", file=sys.stderr)
             return 1

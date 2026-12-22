@@ -4,6 +4,15 @@ Neueste Eintraege oben. Format: `## [YYYY-MM-DD] Kurztitel`
 
 ---
 
+## [2026-12-22] Release v6.2.4 — Befunde aus dem Review von 6.2.3
+
+- **`codex-hook-trust.py` erkennt einen Austausch während der Freigabe:** Fehlt nach dem Schreiben ein Hook oder hat er einen anderen Prüfwert, endet das Skript mit Fehler. Bisher prüfte es nur die Hooks, die Codex dann noch nannte. Ein leeres `--events` ist ein Bedienungsfehler (Exit 2) und gibt nicht mehr alle Hooks frei.
+- **`tests/run-all.sh` startet nur noch mit umgeleitetem Home** (`AGENTIC_OS_TEST_HOME`, gesetzt von `run-isolated.py`). Bisher ließ die Sperre ein Home ohne `.claude/projects` durch, obwohl dort echte Stores liegen können, etwa bei reiner Codex-Nutzung. Ein anderer Wert als `1` zählt nicht, und geerbte Sitzungsvariablen (`CLAUDE_*`, `AGENTIC_OS_*`) erreichen die Gruppen auch beim direkten Start nicht. Ohne Python bricht der Lauf ab, statt Gruppen zu überspringen.
+- **Start-Hook:** Beide git-Abfragen von `reentry_check.py` teilen sich 5 Sekunden und entfallen, wenn der Hook schon 8 seiner 15 Sekunden verbraucht hat. Ein unmögliches Datum in `Last updated` fällt auf das Änderungsdatum zurück.
+- Tests: Gruppen laufen nachweislich nebeneinander und nie mehr als erlaubt; die Hook-Auswahl folgt nachweislich `hooks.json`; `test-run-isolated.sh` braucht kein `timeout` mehr.
+- Bekannte Grenze: Ein von außen angehaltener (nicht beendeter) Testprozess zählt nicht als belegter Platz und kann den Lauf aufhalten, aber nicht grün machen.
+- Versionierung: PATCH, nur Fixes.
+
 ## [2026-12-22] Release v6.2.3 — Briefing warnt vor veraltetem Projektkontext, Testsuite parallel
 
 - **Start-Briefing meldet einen veralteten `project-context.md`** (`reentry_check.py`, Zeile `KONTEXT VERALTET: …`), wenn die Datei mehr als 90 Tage älter ist als der letzte Commit. Es zählt die Zeile `Last updated`, sonst das Änderungsdatum. Bisher gab das Briefing den Stack daraus ungeprüft weiter und nannte dabei Skripte, die es nicht mehr gab. Der Schlüsselsatz von `reentry_check.py --json` bleibt gleich.

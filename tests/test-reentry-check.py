@@ -218,6 +218,25 @@ def main():
     check(rc.context_line(*context("no date", days_old=200)) != "", "no date line: the file's mtime counts")
     check(rc.context_line(*context("no date")) == "", "no date line, fresh file: silent")
     check(rc.context_line(os.path.join(proj, "missing"), proj) == "", "no context file: silent")
+    check(rc.context_line(*context("*Last updated: 2026-02-31*", days_old=200)) != "",
+          "impossible date: the file's mtime counts")
+
+    # 6.2.4: both git calls share one budget - a slow first check shortens or drops the second
+    budgets, real_line, real_check = [], rc.context_line, rc.check
+    rc.context_line = lambda m, p, timeout=None: budgets.append(timeout) or ""
+    clock, real_clock = [0.0], rc.time.monotonic
+    rc.time.monotonic = lambda: clock[0]
+    try:
+        for used in (0, 3, rc.BUDGET_SECONDS):
+            def slow(m, p, used=used):
+                clock[0] += used
+                return {"line": ""}
+            rc.check = slow
+            rc.main([mem, proj])
+    finally:
+        rc.context_line, rc.check, rc.time.monotonic = real_line, real_check, real_clock
+    check(budgets == [rc.BUDGET_SECONDS, rc.BUDGET_SECONDS - 3], f"second call gets the rest, none when used up (got {budgets})")
+
     _remove(os.path.join(proj, ".git"))
     check(rc.context_line(mem, proj) == "", "no git repo: silent")
 

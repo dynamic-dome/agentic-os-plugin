@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 # *Date: 2026-11-12 14:32* (store), *Datum: ...* (central handoff), plus the variants found in real
 # stores: **Date:** 2026-..., a date without time, a trailing note like "(abends)".
@@ -36,6 +37,8 @@ CLOSED_TASK_STATUSES = frozenset({"done", "closed", "cancelled", "deferred"})
 CONTEXT_DATE_RE = re.compile(r"^\*{1,2}Last (?:updated|refreshed):?\*{0,2}:?\s*(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
 # Measured 2026-12-22 over ~70 real stores: 30 days would warn in half of them, 90 names the clearly outdated ones.
 CONTEXT_MAX_DAYS = 90
+# Both git calls together: the start hook has 15 s for everything.
+BUDGET_SECONDS = 5
 
 
 def _summary_date(mem: str) -> str | None:
@@ -70,7 +73,7 @@ def _subjects_since(root: str, since: str) -> list[str]:
     # Commits that only touch .agent-memory are wrap-up's own memory commit, not new work.
     cp = subprocess.run([git, "-C", root, "log", f"--since={_since(since)}", "--format=%s",
                          "--", ".", ":(exclude).agent-memory"],
-                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=BUDGET_SECONDS)
     if cp.returncode != 0:   # e.g. a repo without commits
         return []
     return [s for s in cp.stdout.splitlines() if s.strip()]
@@ -109,11 +112,14 @@ def _context_date(path: str) -> datetime.date:
         for _, line in zip(range(10), fh):
             m = CONTEXT_DATE_RE.match(line.strip())
             if m:
-                return datetime.date.fromisoformat(m.group(1))
+                try:
+                    return datetime.date.fromisoformat(m.group(1))
+                except ValueError:   # e.g. 2026-02-31
+                    break
     return datetime.date.fromtimestamp(os.path.getmtime(path))
 
 
-def context_line(mem: str, project_root: str) -> str:
+def context_line(mem: str, project_root: str, timeout: float = BUDGET_SECONDS) -> str:
     """Warning when project-context.md is more than CONTEXT_MAX_DAYS older than the last commit, else ""."""
     try:
         git = shutil.which("git")
@@ -121,7 +127,7 @@ def context_line(mem: str, project_root: str) -> str:
         if not git or not os.path.isfile(path) or not os.path.exists(os.path.join(project_root, ".git")):
             return ""
         cp = subprocess.run([git, "-C", project_root, "log", "-1", "--format=%cs", "--", ".", ":(exclude).agent-memory"],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         if cp.returncode != 0 or not cp.stdout.strip():
             return ""
         written, last = _context_date(path), datetime.date.fromisoformat(cp.stdout.strip())
@@ -140,11 +146,13 @@ def main(argv: list[str]) -> int:
         args = [a for a in argv if a != "--json"]
         if len(args) != 2:
             return 0
+        started = time.monotonic()
         result = check(args[0], args[1])
         if "--json" in argv:
             print(json.dumps(result, ensure_ascii=False))
         else:
-            for line in (result["line"], context_line(args[0], args[1])):
+            left = BUDGET_SECONDS - (time.monotonic() - started)
+            for line in (result["line"], context_line(args[0], args[1], left) if left > 0.2 else ""):
                 if line:
                     print(line)
     except Exception:

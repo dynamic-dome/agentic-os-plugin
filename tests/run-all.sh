@@ -10,21 +10,30 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# Lock against a run in the real home (5.13.0): a test run that inherits a home holding Claude Code
-# session data can touch the real stores. tests/run-isolated.py redirects HOME and sets
-# AGENTIC_OS_TEST_HOME=1; without that variable this script refuses. `--check-home` checks only the lock
-# (exit 0 or 2) and starts no tests.
-if [ -z "${AGENTIC_OS_TEST_HOME:-}" ] && [ -d "${HOME:-}/.claude/projects" ]; then
-    echo "REFUSED: HOME=${HOME:-} holds Claude Code session data (.claude/projects)." >&2
+# Lock against a run in the real home (5.13.0): the tests can touch the stores of the home they run in.
+# tests/run-isolated.py redirects HOME and sets AGENTIC_OS_TEST_HOME=1; without that variable this script
+# refuses, whatever the home looks like (6.2.4: a home without .claude/projects can still hold real stores,
+# e.g. with Codex only). `--check-home` checks only the lock (exit 0 or 2) and starts no tests.
+if [ "${AGENTIC_OS_TEST_HOME:-}" != 1 ]; then
+    echo "REFUSED: no isolated test home (HOME=${HOME:-})." >&2
     echo "A test run against the real home can touch the real stores." >&2
     echo "Run the suite isolated instead: python tests/run-isolated.py" >&2
     exit 2
 fi
 [ "${1:-}" = "--check-home" ] && exit 0
 
+# The marker alone does not clean the environment: inherited session variables point to real files (a hook
+# under test appends to CLAUDE_ENV_FILE). run-isolated.py drops them too; here it also holds for a direct start.
+for NAME in $(compgen -v | grep -E '^(CLAUDE_|AGENTIC_OS_)') BASH_ENV ENV; do
+    case "$NAME" in
+        AGENTIC_OS_TEST_HOME|AGENTIC_OS_TEST_JOBS) ;;
+        AGENTIC_OS_SNAPSHOT_DIR|AGENTIC_OS_IDENTITY_STORE) ;;   # set per group below
+        *) unset "$NAME" ;;
+    esac
+done
+
 # --- job pool -----------------------------------------------------------------------------------
-# Default: half the cores, at most 6, so a run never takes the whole machine. Without AGENTIC_OS_TEST_HOME
-# (a home without session data, e.g. CI) the groups share that home and therefore run one after another.
+# Default: half the cores, at most 6, so a run never takes the whole machine.
 JOBS="${AGENTIC_OS_TEST_JOBS:-}"
 if [ -z "$JOBS" ]; then
     CORES="$( (nproc || getconf _NPROCESSORS_ONLN) 2>/dev/null | head -1)"
@@ -33,11 +42,11 @@ if [ -z "$JOBS" ]; then
     [ "$JOBS" -lt 1 ] && JOBS=1
 fi
 case "$JOBS" in *[!0-9]*|0) echo "AGENTIC_OS_TEST_JOBS must be a positive number: $JOBS" >&2; exit 2 ;; esac
-[ -z "${AGENTIC_OS_TEST_HOME:-}" ] && JOBS=1
 
 PY_BIN=""
 command -v python3 > /dev/null 2>&1 && PY_BIN="python3"
 [ -z "$PY_BIN" ] && command -v python > /dev/null 2>&1 && PY_BIN="python"
+[ -z "$PY_BIN" ] && { echo "python not found: most test groups need it" >&2; exit 2; }
 
 OUT_DIR="$(mktemp -d)" || exit 2
 trap 'rm -rf "$OUT_DIR"' EXIT
@@ -51,20 +60,16 @@ native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else pr
 # run_group <nr> <sh|py> <script>: runs in a background subshell; <nr>.rc appears only after the test ended.
 run_group() {
     local nr="$1" kind="$2" script="$SCRIPT_DIR/$3" t0=$SECONDS rc home
-    if [ -n "${AGENTIC_OS_TEST_HOME:-}" ]; then
-        home="$HOME/g$nr"
-        mkdir -p "$home/snapshots" || return 1
-        export HOME="$home" USERPROFILE
-        USERPROFILE="$(native "$home")"
-        [ -n "${AGENTIC_OS_SNAPSHOT_DIR:-}" ] && AGENTIC_OS_SNAPSHOT_DIR="$(native "$home/snapshots")"
-        [ -n "${AGENTIC_OS_IDENTITY_STORE:-}" ] && AGENTIC_OS_IDENTITY_STORE="$(native "$home/identity-store")"
-    fi
+    home="$HOME/g$nr"
+    mkdir -p "$home/snapshots" || return 1
+    export HOME="$home" USERPROFILE
+    USERPROFILE="$(native "$home")"
+    [ -n "${AGENTIC_OS_SNAPSHOT_DIR:-}" ] && AGENTIC_OS_SNAPSHOT_DIR="$(native "$home/snapshots")"
+    [ -n "${AGENTIC_OS_IDENTITY_STORE:-}" ] && AGENTIC_OS_IDENTITY_STORE="$(native "$home/identity-store")"
     if [ "$kind" = sh ]; then
         bash "$script"; rc=$?
-    elif [ -n "$PY_BIN" ]; then
-        "$PY_BIN" "$script"; rc=$?
     else
-        rc=skip
+        "$PY_BIN" "$script"; rc=$?
     fi
     echo "$((SECONDS - t0))" > "$OUT_DIR/$nr.sec"
     echo "$rc" > "$OUT_DIR/$nr.rc"
@@ -79,7 +84,6 @@ print_group() {
     cat "$OUT_DIR/$nr.out" 2>/dev/null
     case "$rc" in
         0) echo ">>> $label: ALL PASSED (${sec}s)" ;;
-        skip) echo ">>> $label: SKIPPED (no python found)" ;;
         *) echo ">>> $label: FAILURES DETECTED (exit ${rc:-none})"; TOTAL_ERRORS=$((TOTAL_ERRORS + 1)) ;;
     esac
     echo ""

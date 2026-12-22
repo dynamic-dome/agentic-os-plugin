@@ -259,6 +259,13 @@ if printf '%s' "$BLOCK6" | grep -q "^KONTEXT VERALTET: project-context.md ist vo
 else
   fail "context: warning missing: $BLOCK6"
 fi
+# 6.2.4: a hook that is already late (SECONDS preset instead of a real delay) skips the optional check, not the briefing
+LATE=$(cd "$R" && CLAUDE_PROJECT_DIR="$R" bash -c 'SECONDS=9; . "$1"' late "$DIR/scripts/session-start.sh" < /dev/null 2>/dev/null)
+if printf '%s' "$LATE" | grep -q "AGENTIC OS SESSION BRIEFING" && ! printf '%s' "$LATE" | grep -q "Stand-Abgleich: "; then
+  pass "late hook: briefing without the optional Stand-Abgleich"
+else
+  fail "late hook: $(printf '%s' "$LATE" | head -c 300)"
+fi
 echo "$CTX" | grep -q "Stand-Abgleich" && fail "reentry: line shown without a git repo" || pass "reentry: no line without a git repo"
 
 # 6.0.0: threshold lines live in the start briefing only; each output line of memory-thresholds.sh is its own line.
