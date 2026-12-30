@@ -8,7 +8,7 @@ model: sonnet
 effort: medium
 metadata:
   author: agentic-os
-  version: '5.6'
+  version: '5.7'
   part-of: agentic-os
   layer: core
 ---

@@ -4,6 +4,16 @@ Neueste Eintraege oben. Format: `## [YYYY-MM-DD] Kurztitel`
 
 ---
 
+## [2026-12-30] Release v6.3.0 — Übergaben behalten ihren Inhalt, Hinweis bei langem Kontext, alte Aufgaben im Pflegelauf
+
+- **Der mechanische Lauf ersetzt keine geschriebene Zusammenfassung mehr.** Nachtlauf und PreCompact überschrieben bisher `session-summary.md`, die zentrale Übergabe und den Board-Abschnitt, auch wenn sie nur „Uncommitted changes (n files)“ wussten. Jetzt gilt: nur uncommittete Dateien → alle drei bleiben, wie sie sind (eine fehlende Zusammenfassung wird angelegt). Neue Commits → der vorhandene Text bleibt, die Commits stehen in einem eigenen Abschnitt am Ende (`Since Then (automatic)`, in der Übergabe `Seitdem (automatisch)`, höchstens 10 Punkte). Im Board bleiben alle Zeilen, nur `Updated` und `Repo` werden erneuert, `State` bekommt einen Zusatz. Eine rein automatische Zusammenfassung wird wie bisher ersetzt. Regeln in `scripts/wrapup_parts/supplement.py`.
+- **`reentry_check.py --json` nennt mit `summary_source`, wer die Zusammenfassung geschrieben hat:** `judged`, `supplemented`, `headless` oder `none`. Der Schlüsselsatz wächst damit auf fünf.
+- **Einmaliger Hinweis bei langem Kontext:** Der vorhandene PostToolUse-Hook meldet dem Modell nach einer Dateiänderung, wenn die Sitzung über 200.000 Token Kontext liegt, und schlägt wrap-up und eine frische Sitzung am Aufgabenende vor. Einmal je Überschreitung, wieder scharf erst unter 80 % der Schwelle, still in Subagenten. `AGENTIC_OS_CONTEXT_HINT` setzt eine andere Schwelle, `off` schaltet ab.
+- **Pflegelauf prüft lange unberührte Aufgaben** (`commands/maintain.md`, Step 3b): `scripts/stale_tasks.py` nennt offene Aufgaben ohne Änderung seit mehr als 30 Tagen, der Agent urteilt mit Beleg. `open_tasks.close` nimmt dafür auch `{id, reason}`, neu ist `open_tasks.keep` mit Begründung. Das Alter allein schließt nichts.
+- Tests: neu `tests/test-stale-tasks.py`; neue Fälle in `test-wrapup-core.py`, `test-reentry-check.py` und `test-posttooluse-dirty-tracker.py`.
+- `test-review-sweep.py` verglich ein Dateialter ab heute mit einem festen Stichtag und wäre seit dem 27.12.2026 immer rot; das Alter hängt jetzt am Stichtag.
+- Skill-Version wrap-up 5.7. Versionierung: MINOR, neue Fähigkeiten und abwärtskompatible Felder (`kept`, `summary_source`).
+
 ## [2026-12-22] Release v6.2.4 — Befunde aus dem Review von 6.2.3
 
 - **`codex-hook-trust.py` erkennt einen Austausch während der Freigabe:** Fehlt nach dem Schreiben ein Hook oder hat er einen anderen Prüfwert, endet das Skript mit Fehler. Bisher prüfte es nur die Hooks, die Codex dann noch nannte. Ein leeres `--events` ist ein Bedienungsfehler (Exit 2) und gibt nicht mehr alle Hooks frei.

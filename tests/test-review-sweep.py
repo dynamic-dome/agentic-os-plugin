@@ -123,7 +123,7 @@ def main():
         ]
         write(os.path.join(mem, "learnings", "learnings.json"), json.dumps(rows))
         native = os.path.join(tmp, "memory")
-        old = time.time() - 200 * 86400
+        old = time.mktime((2026, 9, 8, 0, 0, 0, 0, 0, -1)) - 200 * 86400  # relative to --today below, not to the real date
         write(os.path.join(native, "MEMORY.md"), "- [k](kept.md) — x\n")
         write(os.path.join(native, "kept.md"), "k", mtime=old)
         write(os.path.join(native, "orphan-old.md"), "o", mtime=old)

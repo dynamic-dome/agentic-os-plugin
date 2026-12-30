@@ -568,6 +568,47 @@ def main():
 
     shutil.rmtree(root, ignore_errors=True)
 
+    # V3: one hint per crossing of the context limit, never on a normal edit
+    hroot = tempfile.mkdtemp(prefix="dirty-hint-")
+    os.makedirs(os.path.join(hroot, ".agent-memory", "working"))
+    transcript = os.path.join(hroot, "t.jsonl")
+
+    def usage(total, **extra):
+        return json.dumps({"type": "assistant", **extra, "message": {"usage": {
+            "input_tokens": 1000, "cache_creation_input_tokens": 4000, "cache_read_input_tokens": total - 5000}}}) + "\n"
+
+    def hint(text, sid="h1", env=None, **payload):
+        with open(transcript, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        r = run_hook({"tool_name": "Edit", "tool_input": {"file_path": os.path.join(hroot, "a.py")}, "session_id": sid,
+                      "transcript_path": transcript, "cwd": hroot, **payload}, env_project=hroot, extra_env=env)
+        out = r.stdout.decode("utf-8").strip()
+        return json.loads(out)["hookSpecificOutput"] if out else None
+
+    check("hint: below the limit silent", hint(usage(199_000)) is None)
+    first = hint(usage(212_000)) or {}
+    check("hint: above the limit once, with size and way out", first.get("hookEventName") == "PostToolUse"
+          and "212.000" in first["additionalContext"] and "/agentic-os:wrap-up" in first["additionalContext"], str(first))
+    check("hint: not repeated", hint(usage(230_000)) is None)
+    check("hint: a small dip does not re-arm", hint(usage(190_000)) is None and hint(usage(205_000)) is None)
+    check("hint: after a compaction it is armed again", hint(usage(60_000)) is None and hint(usage(201_000)) is not None)
+    check("hint: the last main-thread usage counts, not a subagent's",
+          hint(usage(50_000) + usage(400_000, isSidechain=True), sid="h2") is None)
+    check("hint: silent inside a subagent", hint(usage(300_000), sid="h3", agent_id="a1") is None)
+    check("hint: off by env", hint(usage(300_000), sid="h4", env={"AGENTIC_OS_CONTEXT_HINT": "off"}) is None)
+    check("hint: own limit by env", hint(usage(120_000), sid="h5", env={"AGENTIC_OS_CONTEXT_HINT": "100000"}) is not None)
+    check("hint: broken env value -> default limit", hint(usage(120_000), sid="h6", env={"AGENTIC_OS_CONTEXT_HINT": "x"}) is None)
+    check("hint: transcript without usage or with half a line stays silent",
+          hint('{"type": "user"}\n{"usage": bro', sid="h7") is None)
+    check("hint: large transcript, usage found in its tail",
+          hint(json.dumps({"type": "user", "x": "y" * 900_000}) + "\n" + usage(250_000), sid="h8") is not None)
+    os.remove(transcript)
+    r9 = run_hook({"tool_name": "Edit", "tool_input": {"file_path": os.path.join(hroot, "a.py")}, "session_id": "h9",
+                   "transcript_path": transcript}, env_project=hroot)
+    with open(os.path.join(hroot, ".agent-memory", "working", "dirty-h9.json"), encoding="utf-8") as fh:
+        check("hint: missing transcript still tracks", r9.returncode == 0 and not r9.stdout and json.load(fh)["dirty"] is True)
+    shutil.rmtree(hroot, ignore_errors=True)
+
     # DCO #9890: on Windows os.replace fails with PermissionError while another process reads
     # the marker -> retry, then write in place instead of losing the count; no tmp left.
     import importlib.util

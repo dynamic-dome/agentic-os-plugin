@@ -131,9 +131,12 @@ def _keys(project):
 
 
 def _prepend(existing, new_block, project, cap=CAP):
-    """-> (text, [dropped blocks]); see prepend_block."""
+    """-> (text, [dropped blocks]); see prepend_block. new_block may be a function of this project's
+    current blocks (newest first, aliases included): the headless run supplements a judged one (V1)."""
     keys = _keys(project)
     pre, blocks = split_blocks(existing)
+    if callable(new_block):
+        new_block = new_block([b for b in blocks if _norm(block_project(b)) in keys])
     kept = [b for b in (_demote(b) for b in blocks) if _norm(block_project(b)) not in keys]
     allb = [new_block.strip()] + kept
     body = SEP.join(allb[:cap]) + "\n"
@@ -171,9 +174,10 @@ def _heading_matches(line, project):
 
 
 def replace_board_section(existing, project, section):
-    """Replace only this project's '## <project>' section (heading -> next '---' or '## '), else append."""
+    """Replace only this project's '## <project>' section (heading -> next '---' or '## '), else append.
+    section may be a function of the current section's text ('' when there is none), see _prepend."""
     lines = (existing if existing is not None else BOARD_STUB).splitlines()
-    sec = section.strip("\n").splitlines()
+    make = section if callable(section) else (lambda _old: section)
     for i, ln in enumerate(lines):
         if _heading_matches(ln, project):
             end = i + 1
@@ -182,7 +186,9 @@ def replace_board_section(existing, project, section):
                     end += 1
                     break
                 end += 1
+            sec = make("\n".join(lines[i:end])).strip("\n").splitlines()
             return "\n".join(lines[:i] + sec + lines[end:]).rstrip("\n") + "\n"
+    sec = make("").strip("\n").splitlines()
     base = "\n".join(lines).rstrip("\n")
     return f"{base}\n\n" + "\n".join(sec) + "\n"
 

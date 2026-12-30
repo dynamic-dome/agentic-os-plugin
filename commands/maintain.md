@@ -231,6 +231,26 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/bridge_projection.py" .agent-memory --agen
   projections again. The whole run goes back to the snapshot of its first chunk apply (the
   `Rückholpunkt`) while it exists; otherwise through the `update_log` entries of the run (`old`/`new`).
 
+## Step 3b: Open tasks (same judge, same writer)
+
+```bash
+python "${CLAUDE_PLUGIN_ROOT}/scripts/stale_tasks.py" .agent-memory
+```
+
+Lists the open tasks nobody touched for more than 30 days. Age makes a task a candidate, never a verdict.
+Check each one against a hard trace - git log, the file or todo it names, a date in its title - and write the
+verdicts as a plan of its own (no `pflegelauf_stamp`), dry run first:
+
+```json
+{ "date": "YYYY-MM-DD",
+  "open_tasks": { "close": [ { "id": "T-012", "reason": "erledigt: Commit abc123" } ],
+                  "keep":  [ { "id": "T-019", "reason": "wartet auf Antwort von außen" } ] } }
+```
+
+- **erledigt / überholt** → `close`; the reason names the trace (commit, closed todo, date that has passed).
+- **gilt noch** → `keep`; the task leaves the list for 30 days, the reason stays on the row.
+- **No trace found** → leave the task alone and list it in the report. Never close on a guess.
+
 ## Step 4: JSON repair (the only owner step)
 
 For `context/decisions.json`, `context/open-tasks.json`, `learnings/learnings.json`,
@@ -265,6 +285,7 @@ Pflegelauf {date}:
   Urteile: {n} (doppelt {a}, überholt {b}, gegenstandslos {g}, verwandt {c}, global {d}, bleibt {e}); geschrieben: {superseded} ersetzt, {obsolete} gegenstandslos, {review_after} Prüftermine, {p} Zeiger; Rückholpunkt {run_snapshot}
   Lücken: {ids with reason | keine}
   Verankerung: {anchored}/{eligible}, {pointers} Zeiger, verlorene Anker: {ids | keine}
+  Aufgaben: {stale} von {open} lange unberührt; geschlossen {c}, gilt noch {k}, ohne Beleg offen gelassen {o}
   JSON: {n}/{total} lesbar ({n_repaired} repariert); zentrales Profil: {inaktiv | ok | n Probleme}
 ```
 

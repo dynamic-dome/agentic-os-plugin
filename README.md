@@ -41,6 +41,8 @@ rule and report one line per verdict. Nothing is deleted.
 
 Everything in between is normal Claude Code work. Three command hooks do bookkeeping only (the briefing at
 start, a dirty-tracker after edits, the mechanical consolidation before a compaction). No hook calls a language model.
+When a session context exceeds 200,000 tokens, the edit hook tells the agent once that a wrap-up and a fresh session
+would be cheaper (`AGENTIC_OS_CONTEXT_HINT=off` disables it).
 
 ```
 .agent-memory/

@@ -25,6 +25,11 @@ Contract (must never break):
   doubt a path stays own work: noise in the own store, never a lost session.
   transcript_path and cwd from the payload are kept for the harvest rules
   (harvest_state.py); foreign_write_count counts edits for the rule "trivial".
+- One hint per crossing (V3): when the last request of the main thread carried more
+  than CONTEXT_LIMIT tokens, the hook prints ONE additionalContext line and arms
+  again only below REARM_SHARE of the limit (after a compaction). It runs here
+  because this hook starts anyway: no extra process, no model call.
+  AGENTIC_OS_CONTEXT_HINT sets another limit, "off" or 0 turns it off.
 - One update at a time per store (the store lock, shared with apply_wrapup):
   two hooks of one session must never lose each other's dirty flag. After
   LOCK_TIMEOUT_S the hook writes unlocked - tracking beats a lost write.
@@ -63,6 +68,11 @@ PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULT
 SKIP_MARKERS = ("/.agent-memory/", "/appdata/local/temp/claude/", "/.git/")
 FOREIGN_MAX_STORES = 20
 LOCK_TIMEOUT_S = 2.0
+# Measured 2026-12-30 over 148 interactive sessions (30 days): requests above 200k tokens were 58 % of the
+# calls and 72 % of all context read.
+CONTEXT_LIMIT = 200_000
+REARM_SHARE = 0.8
+TAIL_BYTES = 512 * 1024
 
 
 def _safe_count(value) -> int:
@@ -106,6 +116,61 @@ def _owner(path, own_root):
         if parent == d:
             return None
         d = parent
+
+
+def _context_limit() -> int:
+    raw = os.environ.get("AGENTIC_OS_CONTEXT_HINT", "").strip().lower()
+    if raw == "off":
+        return 0
+    try:
+        return max(0, int(raw)) if raw else CONTEXT_LIMIT
+    except ValueError:
+        return CONTEXT_LIMIT
+
+
+def _context_tokens(transcript):
+    """Context size of the main thread's last request, from the end of the transcript; None when unknown."""
+    try:
+        with open(transcript, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - TAIL_BYTES))
+            lines = fh.read().splitlines()
+    except (OSError, TypeError, ValueError):
+        return None
+    for line in reversed(lines):
+        if b'"usage"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+            if row.get("type") != "assistant" or row.get("isSidechain"):
+                continue
+            usage = row["message"]["usage"]
+            total = sum(int(usage.get(k) or 0) for k in
+                        ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # a cut first line or a foreign record
+        if total:
+            return total
+    return None
+
+
+def _context_hint(state, data):
+    """The hint text on the first edit above the limit, else None. Keeps its arming in state["context_hint"]."""
+    limit = _context_limit()
+    if not limit or data.get("agent_id"):  # a subagent cannot end the session
+        return None
+    tokens = _context_tokens(data.get("transcript_path"))
+    if tokens is None:
+        return None
+    if tokens < limit * REARM_SHARE:
+        state.pop("context_hint", None)
+    if tokens <= limit or state.get("context_hint"):
+        return None
+    state["context_hint"] = tokens
+    size, cap = (f"{n:,}".replace(",", ".") for n in (tokens, limit))
+    return (f"Kontextgröße dieser Sitzung: {size} Token (Schwelle {cap}). Jeder weitere Aufruf liest diesen Kontext "
+            "erneut. Ein günstiger Schnitt ist das Ende der laufenden Aufgabe: dem Nutzer dann /agentic-os:wrap-up "
+            "und eine frische Sitzung vorschlagen. Laufende Arbeit braucht keine Unterbrechung.")
 
 
 def _store_lock(memory_dir):
@@ -171,13 +236,15 @@ def main() -> None:
     state_path = os.path.join(working_dir, f"dirty-{sid}.json")
     try:
         with _store_lock(memory_dir):
-            _update(state_path, data, raw_sid, kept, foreign)
+            hint = _update(state_path, data, raw_sid, kept, foreign)
     except _LockTimeout:
-        _update(state_path, data, raw_sid, kept, foreign)
+        hint = _update(state_path, data, raw_sid, kept, foreign)
+    if hint:  # ASCII-escaped JSON: independent of the console code page
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": hint}}))
 
 
-def _update(state_path, data, raw_sid, kept, foreign) -> None:
-    """Read-modify-write of this session's marker (callers hold the store lock)."""
+def _update(state_path, data, raw_sid, kept, foreign):
+    """Read-modify-write of this session's marker (callers hold the store lock). -> context hint or None"""
     state = {}
     if os.path.isfile(state_path):
         try:
@@ -188,6 +255,7 @@ def _update(state_path, data, raw_sid, kept, foreign) -> None:
         except Exception:
             state = {}  # corrupt file -> rebuild from scratch
 
+    hint = _context_hint(state, data)
     now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     for key in ("transcript_path", "cwd"):  # harvest-rule basis; a payload without them keeps the old value
         value = data.get(key)
@@ -214,7 +282,7 @@ def _update(state_path, data, raw_sid, kept, foreign) -> None:
         state.setdefault("dirty", False)
         state.setdefault("started", now)
         _write_state(state_path, state)
-        return
+        return hint
     touched = state.get("touched_files")
     if not isinstance(touched, list):
         touched = []
@@ -248,6 +316,7 @@ def _update(state_path, data, raw_sid, kept, foreign) -> None:
     )
 
     _write_state(state_path, state)
+    return hint
 
 
 REPLACE_TRIES = 3

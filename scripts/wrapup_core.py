@@ -48,6 +48,7 @@ import store_lock  # noqa: E402
 from preprocess_state import open_tasks  # noqa: E402
 from wrapup_parts.handoff import rescue_blocks, rescue_dropped, write_board, write_central  # noqa: E402
 from wrapup_parts.harvest import harvest  # noqa: E402
+from wrapup_parts import supplement as sup  # noqa: E402
 from wrapup_parts.prelude_gaps import prelude_gaps, resolve_log_dir  # noqa: E402
 from wrapup_parts.wikinote import write_session_note  # noqa: E402
 
@@ -230,9 +231,12 @@ def _paths_of(iterations):
     return files
 
 
+def _done_lines(iterations):
+    return [_cut(f"- {it.get('type', 'feature')}: {it.get('title', '')}", 180) for it in iterations[:8]]
+
+
 def _handoff_block(project, now, iterations, tasks, repo, n_open, top, agent):
-    done = [_cut(f"- {it.get('type', 'feature')}: {it.get('title', '')}", 180)
-            for it in iterations[:8]] or ["- (nichts geerntet)"]
+    done = _done_lines(iterations) or ["- (nichts geerntet)"]
     files = _paths_of(iterations)
     lines = ["# Letzte Session", "", f"*Datum: {now}*", f"*Agent: {agent} (headless)*", f"*Projekt: {project}*", "",
              "## Was wurde gemacht", *done, "",
@@ -298,6 +302,22 @@ def _projections(mem, project_root, home, central=None):
     return out
 
 
+def _headless_summary(mem, plan, commits, args, now, touched, tally):
+    """session-summary.md of a headless run: never replaces a judged text (rules: wrapup_parts/supplement.py)."""
+    path = os.path.join(mem, "session-summary.md")
+    old = ""
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8-sig") as fh:  # an undecodable file raises ValueError: refused, not replaced
+            old = fh.read()
+    source = sup.summary_source(old)
+    if aw.is_central_store(mem, args.central_dir) or source == "none" or (commits and source == "headless"):
+        aw.apply_session_summary(mem, plan, args.dry_run, touched, tally, args.central_dir)
+    elif commits:
+        body = sup.supplement(old, sup.LOCAL_HEAD, _done_lines(commits), now)
+        aw.write_atomic(mem, "session-summary.md", body, args.dry_run, touched)
+        tally["session_summary_lines"] = len(body.splitlines())
+
+
 def cmd_apply_headless(args):
     mem = os.path.abspath(args.mem)
     if not os.path.isdir(mem):
@@ -338,6 +358,7 @@ def cmd_apply_headless(args):
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     session_id = f"headless-{date}"
     iterations = harvest(project_root, mem, _since(mem, dirty))
+    commits = sup.commits_only(iterations)
     tasks = open_tasks(mem)
     top = _cut(tasks[0]["title"], 100) if tasks else "keine"
     aliases = cfg.get("project_aliases") if isinstance(cfg.get("project_aliases"), list) else []
@@ -382,7 +403,7 @@ def cmd_apply_headless(args):
         with guard:
             aw.validate_plan(mem, plan)
             aw.apply_iterations(mem, plan, date, args.dry_run, touched, tally)
-            aw.apply_session_summary(mem, plan, args.dry_run, touched, tally, args.central_dir)
+            _headless_summary(mem, plan, commits, args, now, touched, tally)
     except (aw.PlanError, OSError, ValueError) as exc:  # ValueError: decode/shape (5.2.1)
         return _emit({"ok": False, "mode": "headless", "error": f"store: {exc}", "files_written": touched,
                       "note": "consolidation marker NOT written - dirty state stays honest"}, 2)
@@ -402,7 +423,13 @@ def cmd_apply_headless(args):
     section = (f"## {project}\n*Updated: {now} by {agent} (headless)*\n"
                f"- State: automatisch konsolidiert, {len(iterations)} Iterationen\n- Next: {top}\n"
                f"- Repo: branch {repo['branch']}, uncommitted {repo['uncommitted']}, last {repo['last'][:40]}\n\n---\n")
-    handoff = _publish(mem, args, block, section, names)
+    if commits:
+        handoff = _publish(
+            mem, args,
+            lambda own: sup.central_block(own, block, project, _done_lines(commits), now),
+            lambda old: sup.board_section(old, section, len(commits)), names)
+    else:  # touched files alone say nothing the next session could use: no handoff, no board
+        handoff = {"central": "skipped(only uncommitted files)", "board": "skipped(only uncommitted files)"}
 
     wiki_root = args.wiki_root or cfg.get("wiki_root") or ""
     if not wiki_root:

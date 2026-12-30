@@ -181,6 +181,8 @@ group py "test-memory-index-projection.py" "Memory index projection tests"
 group py "test-review-sweep.py" "Review sweep tests"
 # Run reentry check tests (Stand-Abgleich briefing vs git, T-088)
 group py "test-reentry-check.py" "Reentry check tests"
+# Run stale-task tests (candidates and verdicts of the Pflegelauf for open tasks)
+group py "test-stale-tasks.py" "Stale-tasks tests"
 # Run session-start identity tests (P2: User line from the profile projection, central before project)
 group sh "test-session-start-identity.sh" "Session-start identity tests"
 # Run memory-thresholds tests (5.2.1: thresholds only report, D-021)

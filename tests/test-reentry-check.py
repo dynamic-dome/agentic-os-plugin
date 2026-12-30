@@ -135,6 +135,18 @@ def main():
     cp = run_cli(os.path.join(proj, "does-not-exist"), proj)
     check(cp.returncode == 0 and cp.stdout.strip() == "", "missing memory dir -> CLI exit 0, no output")
 
+    print("Case 6a: who wrote the summary (V2)")
+    for text, want in (("# Last Session\n\n*Date: 2026-01-01*\n\n- vom Judge\n", "judged"),
+                       ("# Last Session\n\n## Active Warnings\n\n- Headless konsolidiert (Nachtlauf, ohne Judge): x\n", "headless"),
+                       ("# Last Session\n\n- vom Judge\n\n## Since Then (automatic)\n\n- feature: a\n", "supplemented"),
+                       ("# Last Session\n\n- Text nennt Headless konsolidiert nur mitten im Satz\n", "judged"),
+                       ("\n", "none")):
+        proj, mem = project()
+        put(os.path.join(mem, "session-summary.md"), text)
+        check(rc.check(mem, proj).get("summary_source") == want, f"summary_source {want}")
+    os.remove(os.path.join(mem, "session-summary.md"))
+    check(rc.check(mem, proj).get("summary_source") == "none", "no summary file -> none")
+
     print("Case 6b: other date formats in real stores (review T-088)")
     proj, mem = project(summary_head="**Date:** 2026-01-01 10:00", commits=("feat: a",))
     r = rc.check(mem, proj)
@@ -189,8 +201,9 @@ def main():
         data = json.loads(cp.stdout)
     except ValueError:
         data = {}
-    check(data.get("commits_since") == 1 and set(data) == {"summary_date", "commits_since", "open_tasks_in_commits", "line"},
-          "CLI --json gives the four keys")
+    check(data.get("commits_since") == 1 and set(data) == {"summary_date", "commits_since", "open_tasks_in_commits", "line",
+                                                           "summary_source"},
+          "CLI --json gives the five keys")
 
     print("Case 8: outdated project-context.md (6.2.3)")
     today = datetime.date.today()

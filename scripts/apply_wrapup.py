@@ -166,6 +166,7 @@ if _HERE not in sys.path:
 from projection_text import SUMMARY_CHARS as SUMMARY_MAX  # noqa: E402
 from projection_text import anchor_ok, local_config, split_anchor  # noqa: E402
 import store_lock  # noqa: E402
+from reentry_check import CLOSED_TASK_STATUSES  # noqa: E402
 import store_snapshot  # noqa: E402
 import harvest_state  # noqa: E402
 import identity_quote  # noqa: E402
@@ -603,6 +604,7 @@ def validate_plan(mem, plan, paths=None):
     for task in ((plan.get("open_tasks") or {}).get("add") or []):
         if not (task.get("title") or "").strip():
             raise PlanError("open task without 'title'")
+    validate_task_verdicts(mem, plan)
 
     validate_principles(mem, plan)
     validate_principle_retire(mem, plan)
@@ -2843,10 +2845,41 @@ def apply_soul_candidates(mem, plan, date, dry, touched, tally):
                      existing.rstrip() + "\n" + "".join(block), dry, touched)
 
 
+def task_verdicts(plan):
+    """-> (close {id: reason or None}, keep {id: reason}). `close` takes plain ids or {"id", "reason"}."""
+    spec = plan.get("open_tasks") or {}
+    close = {(t.get("id") if isinstance(t, dict) else t): (t.get("reason") if isinstance(t, dict) else None)
+             for t in spec.get("close") or []}
+    return close, {t.get("id"): t.get("reason") for t in spec.get("keep") or []}
+
+
+def validate_task_verdicts(mem, plan):
+    """Pflegelauf verdicts on open tasks: a reason is part of the verdict, refused before the first byte."""
+    spec = plan.get("open_tasks") or {}
+    for key in ("close", "keep"):
+        for t in spec.get(key) or []:
+            if key == "close" and isinstance(t, str):
+                continue
+            if not (isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("reason"), str)
+                    and t["reason"].strip()):
+                raise PlanError(f"open_tasks.{key}: {t!r} needs an 'id' and a 'reason'")
+    if not spec.get("keep"):
+        return
+    close, keep = task_verdicts(plan)
+    if set(close) & set(keep):
+        raise PlanError(f"open_tasks: {sorted(set(close) & set(keep))} in close and keep")
+    live = {r.get("id") for r in load_json(mem, "context/open-tasks.json", [])
+            if isinstance(r, dict) and r.get("status") not in CLOSED_TASK_STATUSES}
+    unknown = sorted(set(keep) - live)
+    if unknown:
+        raise PlanError(f"open_tasks.keep: {unknown} not found among the open tasks")
+
+
 def apply_open_tasks(mem, plan, date, dry, touched, tally):
     spec = plan.get("open_tasks") or {}
-    add, close = spec.get("add") or [], set(spec.get("close") or [])
-    if not add and not close:
+    add = spec.get("add") or []
+    close, keep = task_verdicts(plan)
+    if not add and not close and not keep:
         return
     rows = load_json(mem, "context/open-tasks.json", [])
     archive = archived_rows(mem, "context/open-tasks.json") if add else []
@@ -2859,8 +2892,14 @@ def apply_open_tasks(mem, plan, date, dry, touched, tally):
         if r.get("id") in close and r.get("status") != "closed":
             r["status"] = "closed"
             r["updated"] = date
-            r["resolution"] = "resolved in wrap-up"
+            r["resolution"] = (close[r["id"]] or "resolved in wrap-up").strip()
             tally["tasks_closed"] += 1
+        elif r.get("id") in keep:  # still valid: the date moves, the reason stays readable on the row
+            verdict = {"date": date, "reason": keep[r["id"]].strip()}
+            earlier = r["kept"] if isinstance(r.get("kept"), list) else []
+            if verdict not in earlier:  # the same plan applied twice changes nothing
+                r["updated"], r["kept"] = date, [*earlier, verdict]
+                tally["tasks_kept"] += 1
     for t in add:
         title = (t.get("title") or "").strip()
         if not title:
@@ -3033,7 +3072,7 @@ def new_tally() -> dict:
         "candidates_expired": 0, "candidates_expired_ids": [],
         "identity_target": "project", "central_path": None, "queue_open": 0,
         "soul_candidates_added": 0, "soul_skipped_duplicate": 0, "soul_rejected_trust": 0,
-        "tasks_added": 0, "tasks_closed": 0, "tasks_skipped_duplicate": 0,
+        "tasks_added": 0, "tasks_closed": 0, "tasks_kept": 0, "tasks_skipped_duplicate": 0,
         "session_summary_lines": 0, "dirty_files_consolidated": 0,
         "touched_files_seen": 0, "warnings": [],
         "transcript_override_rejected": False, "session_binding_mismatch": False,

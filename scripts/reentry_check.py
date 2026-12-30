@@ -9,6 +9,10 @@ whose id a commit subject names - the briefing may be older than the repo.
 A second line warns when context/project-context.md is much older than the last commit (6.2.3): the
 briefing quotes its stack, and a cache nobody refreshed names parts that are long gone.
 
+--json also names who wrote the summary (`summary_source`, V2): judged, supplemented (judged plus
+automatic commits), headless (no judge) or none - the share of judged ones says whether the next
+session starts with content.
+
 Without --json only the line is printed (empty when nothing differs). Exit is always 0: the
 SessionStart hook must never fail because of this check. Any error yields an empty line.
 """
@@ -23,6 +27,12 @@ import shutil
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from wrapup_parts.supplement import summary_source
+except Exception:  # standalone copy without the package: the check itself must keep working
+    summary_source = None
 
 # *Date: 2026-11-12 14:32* (store), *Datum: ...* (central handoff), plus the variants found in real
 # stores: **Date:** 2026-..., a date without time, a trailing note like "(abends)".
@@ -48,6 +58,16 @@ def _summary_date(mem: str) -> str | None:
             if m:
                 return f"{m.group(1)} {m.group(2)}" if m.group(2) else m.group(1)
     return None
+
+
+def _source(mem: str) -> str | None:
+    if summary_source is None:
+        return None
+    try:
+        with open(os.path.join(mem, "session-summary.md"), encoding="utf-8-sig", errors="replace") as fh:
+            return summary_source(fh.read())
+    except OSError:
+        return "none"
 
 
 def _since(date: str) -> str:
@@ -89,7 +109,8 @@ def _line(n: int, date: str, ids: list[str]) -> str:
 
 
 def check(mem: str, project_root: str) -> dict:
-    result = {"summary_date": None, "commits_since": 0, "open_tasks_in_commits": [], "line": ""}
+    result = {"summary_date": None, "commits_since": 0, "open_tasks_in_commits": [], "line": "",
+              "summary_source": _source(mem)}
     try:
         date = _summary_date(mem)
         result["summary_date"] = date

@@ -1184,6 +1184,141 @@ def _second(env, sid, seconds):
     age(_dirty(env, sid), seconds)
 
 
+JUDGED_SUMMARY = ("# Last Session\n\n*Date: 2026-09-23 10:00*\n*Agent: Claude Code*\n\n## What Was Done\n\n"
+                  "- reiche Zusammenfassung vom Judge\n\n## Open Items\n\n- none\n")
+
+
+def _judged_env(only_uncommitted):
+    """setup_core plus a judged summary, a judged handoff block below a foreign one and a judged board section."""
+    env = setup_core()
+    if only_uncommitted:  # the marker covers all commits: only the touched, uncommitted c.txt is left
+        put(os.path.join(env["mem"], "consolidation-marker.json"),
+            json.dumps({"last_wrapup": "2099-01-01T00:00:00+00:00", "consolidated_sessions": ["old"]}))
+    env["local"] = os.path.join(env["mem"], "session-summary.md")
+    env["hand"] = os.path.join(env["central"], ".agent-memory", "session-summary.md")
+    env["board"] = os.path.join(env["central"], "cross-project-status.md")
+    put(env["local"], JUDGED_SUMMARY)
+    put(env["hand"], block("projB", "2026-09-24 08:20") + "\n---\n\n"
+        + block("projA", "2026-09-23 10:00", "Vorherige Session (2026-09-23 10:00 projA, erhalten)"))
+    put(env["board"], "# Cross-Project Status Board\n\n## projA\n*Updated: 2026-09-23 10:00 by Claude Code*\n"
+                      "- State: Judge-Stand\n- Next: Judge-Schritt\n- Repo: alt\n\n---\n")
+    return env
+
+
+def test_headless_keeps_judged():
+    print("=== headless never replaces a judged summary (V1) ===")
+    env = _judged_env(only_uncommitted=True)
+    try:
+        before = {k: read(env[k]) for k in ("local", "hand", "board")}
+        rc, out = run_core(env)
+        check(rc == 0 and out.get("status") == "consolidated" and out.get("marker_written") is True,
+              f"uncommitted only: consolidated, marker written {rc} {str(out)[:300]}")
+        check(all(read(env[k]) == before[k] for k in before),
+              "uncommitted only: summary, central handoff and board stay byte-identical")
+        check("Uncommitted changes" in read(os.path.join(env["mem"], "iterations", "iteration-log.md")),
+              "uncommitted only: the fact still lands in the iteration log")
+        check(str(out.get("handoff", {}).get("central")).startswith("skipped("), f"reported as skipped {out.get('handoff')}")
+    finally:
+        cleanup(env)
+
+    env = setup_core()
+    try:  # nothing to protect: a first summary is still written, the central handoff is not flooded
+        put(os.path.join(env["mem"], "consolidation-marker.json"),
+            json.dumps({"last_wrapup": "2099-01-01T00:00:00+00:00", "consolidated_sessions": ["old"]}))
+        run_core(env)
+        check("Uncommitted changes" in read(os.path.join(env["mem"], "session-summary.md")),
+              "uncommitted only without a summary: the headless one is written")
+    finally:
+        cleanup(env)
+
+    env = _judged_env(only_uncommitted=False)
+    try:
+        rc, out = run_core(env)
+        local, hand, board = read(env["local"]), read(env["hand"]), read(env["board"])
+        check(local.startswith(JUDGED_SUMMARY.rstrip("\n")) and "## Since Then (automatic)" in local and "add a" in local,
+              f"commits: judged summary kept, commits appended {local[-300:]!r}")
+        own = hand.split("\n---\n")[0]
+        check(own.startswith("# Letzte Session") and "- work in projA" in own and "add a" in own
+              and "## Seitdem (automatisch)" in own and "(headless)" not in own,
+              f"commits: judged block kept, moved up, supplemented {own!r}")
+        check(hand.count("*Projekt: projA*") == 1 and "- work in projB" in hand, "commits: one block per project, foreign block kept")
+        check("- State: Judge-Stand" in board and "- Next: Judge-Schritt" in board and "- Repo: alt" not in board,
+              f"commits: board keeps the judged state, repo line is new {board!r}")
+        # second run with one more commit: the section grows, it is never doubled
+        put(os.path.join(env["proj"], "n.txt"), "n")
+        git(env["proj"], "add", "n.txt")
+        git(env["proj"], "commit", "-q", "-m", "feat: zweite Runde")
+        os.remove(os.path.join(env["mem"], "consolidation-marker.json"))
+        d = json.loads(read(_dirty(env, "s1")))
+        d.update({"dirty": True, "consolidated_at": None, "last_consolidated_at": None})
+        put(_dirty(env, "s1"), json.dumps(d))
+        age(_dirty(env, "s1"), HOURS_AGO)
+        run_core(env)
+        local, own = read(env["local"]), read(env["hand"]).split("\n---\n")[0]
+        check(all(t.count("(automati") == 1 and "zweite Runde" in t and t.count("add a") == 1 for t in (local, own)),
+              f"second run: one section, new commit added, no repeats {local[-400:]!r}")
+        check("reiche Zusammenfassung vom Judge" in local and "- work in projA" in own, "second run: judged text still there")
+    finally:
+        cleanup(env)
+
+    env = _judged_env(only_uncommitted=False)
+    try:  # a headless summary carries nothing worth keeping: it is replaced as before
+        put(env["local"], "# Last Session\n\n## What Was Done\n\n- alt\n\n## Active Warnings\n\n"
+                          "- Headless konsolidiert (Nachtlauf, ohne Judge): x\n")
+        run_core(env)
+        check("- alt" not in read(env["local"]) and "add a" in read(env["local"]), "headless summary is replaced")
+    finally:
+        cleanup(env)
+
+
+def test_supplement_edges():
+    print("=== supplement.py: hand-written lines survive (review 2026-12-30) ===")
+    from wrapup_parts import handoff, supplement as sup
+
+    text = sup.supplement("# Last Session\n\n- echt\n", sup.LOCAL_HEAD, ["- feature: a"], "T1")
+    text += "\n### Nachtrag\n\nWICHTIG: Deploy noch offen\n- Von Hand\n  * eingerueckt\n"
+    for n in ("T2", "T3"):
+        text = sup.supplement(text, sup.LOCAL_HEAD, ["- fix: b"], n)
+    check(all(text.count(s) == 1 for s in ("### Nachtrag", "WICHTIG: Deploy noch offen", "- Von Hand", "  * eingerueckt",
+                                           "- echt", "- feature: a", "- fix: b", sup.LOCAL_HEAD, "*Stand: T3*"))
+          and "T2" not in text, f"A: lines added by hand below the automatic section stay, once {text!r}")
+    many = sup.supplement(text, sup.LOCAL_HEAD, [f"- feature: n{i}" for i in range(12)], "T4")
+    check("- Von Hand" in many and "WICHTIG" in many and many.count("- feature: n") == sup.MAX_BULLETS,
+          "A: the cap counts automatic lines only")
+
+    text = sup.supplement("# L\n\n- echt\n", sup.LOCAL_HEAD, ["- feature: a"], "T1")
+    text = text.rstrip("\n") + "\n- achtung: direkt darunter\n  Grund: x\n\n- fix: von Hand nach der Leerzeile\n"
+    for i in range(3):
+        text = sup.supplement(text, sup.LOCAL_HEAD, [f"- feature: n{i}{j}" for j in range(8)], "T2")
+    check("- achtung: direkt darunter\n  Grund: x\n" in text and text.count("- fix: von Hand") == 1,
+          f"N1: hand-written bullets shaped like a commit line are no commit lines {text!r}")
+
+    fresh = "## P\n*Updated: neu by X (headless)*\n- State: automatisch konsolidiert, 2 Iterationen\n- Next: auto\n- Repo: neu\n\n---\n"
+    old = "## P\n*Updated: alt by X*\n- State: Stand\n- Next: Schritt\n- Blocker: wartet\n- Repo: alt\nFreitext\n\n---"
+    got = sup.board_section(sup.board_section(old, fresh, 1), fresh, 2)
+    check("- Blocker: wartet" in got and "Freitext" in got and "- Next: Schritt" in got and "- Repo: neu" in got
+          and "Updated: neu" in got and "alt" not in got and got.count("seitdem automatisch") == 1 and got.count("---") == 1,
+          f"B: a judged board section keeps every line, only Updated and Repo are renewed {got!r}")
+    got = sup.board_section("## P\n- Blocker: ohne Stand\n", fresh, 1)
+    check("ohne Stand" in got and "automatisch konsolidiert" not in got, f"B: section without a State line is kept {got!r}")
+    check(sup.board_section("", fresh, 1) == fresh and sup.board_section(fresh, fresh, 1) == fresh, "B: none or headless -> fresh")
+
+    schema = read(os.path.join(ROOT, "scripts", "mem-schema.sh"))
+    stub = schema.split("session-summary.md\" << 'EOFILE'\n", 1)[1].split("\nEOFILE", 1)[0]
+    check("First session" in stub and sup.summary_source(stub) == "none", "C: the stub of a new store is no judged summary")
+    check(sup.summary_source(stub + "\n- von Hand\n") == "judged", "C: a stub somebody wrote into is kept")
+
+    auto = "# Letzte Session\n\n*Datum: 2026-12-02 10:00*\n*Agent: X (headless)*\n*Projekt: P*\n\n- auto\n"
+    real = "# Vorherige Session (2026-12-01 10:00 P-Alias, erhalten)\n\n*Datum: 2026-12-01 10:00*\n*Agent: X*\n\n- echter Text\n"
+    new = lambda own: sup.central_block(own, auto, "P", ["- feature: a"], "T1")
+    text = auto + "\n---\n\n" + real
+    for _ in range(2):
+        text = handoff.prepend_block(text, new, ["P", "P-Alias"])[0]
+    check(text.count("- echter Text") == 1 and text.count("# Letzte Session") == 1 and "# Vorherige" not in text
+          and "- auto" not in text, f"D: an older judged block under an alias wins over a newer headless one {text!r}")
+    check(text.count("*Projekt: P*") == 1, f"F: a block without a project line gets one {text!r}")
+
+
 def test_live_session():
     print("=== wrapup_core apply --headless --live-session (6.1.0, PreCompact safety net) ===")
     env = setup_core(active=True)
@@ -1328,6 +1463,8 @@ def main():
     test_handoff_lock_timeout()
     test_wikinote()
     test_core()
+    test_headless_keeps_judged()
+    test_supplement_edges()
     test_live_session()
     test_agent_label()
     test_precompact_hook()
